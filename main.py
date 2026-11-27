@@ -43,8 +43,12 @@ origins = [
 # Make the DeclarativeMeta
 
 #  REEMPLAZO CORRECTO CON LA BASE DECLARADA:
-DATABASE_URL = f"postgresql://postgres:{'VAMOSlobo2013'}@localhost:5432/laburantes_db"
-##DATABASE_URL = "postgresql://postgres:tu_contraseña_de_dbeaver@localhost:5432/laburantes_db"
+import os
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://postgres:VAMOSlobo2013@localhost:5432/laburantes_db"
+)
 engine = create_engine(DATABASE_URL)
 Base = declarative_base()
 
