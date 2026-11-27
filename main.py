@@ -285,8 +285,8 @@ from fastapi.responses import JSONResponse
 SessionDep = Annotated[Session, Depends(get_session)]
 app = FastAPI()
 # Ruta absoluta a la carpeta de fotos
+os.makedirs("fotos", exist_ok=True)
 app.mount("/static", StaticFiles(directory="fotos"), name="static")
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['*'],
