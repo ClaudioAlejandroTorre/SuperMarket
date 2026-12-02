@@ -1,4 +1,5 @@
 """ 
+Versión con comercios tomada de render funcionando y modificada por Claude con varios Comercios
 Versión 12/11/2026 con modificación de precio
 /*Versión 4/11/2026 trabaja local con expo y permite que relación NaN entre Trabajadores y Servicios
 versión con expo qr y base de datos local
