@@ -1,5 +1,4 @@
 """ 
-Versión con comercios tomada de render funcionando y modificada por Claude con varios Comercios
 Versión 12/11/2026 con modificación de precio
 /*Versión 4/11/2026 trabaja local con expo y permite que relación NaN entre Trabajadores y Servicios
 versión con expo qr y base de datos local
@@ -19,6 +18,7 @@ FastAPI app called 'Laburing' that serves information about Servicios y Trabajad
 from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Depends, status
 from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, select, Select, DateTime
+from sqlalchemy import Boolean, UniqueConstraint  # FASE 1 (comercios)
 from sqlalchemy.orm import declarative_base, relationship, joinedload
 from sqlalchemy.schema import PrimaryKeyConstraint
 from typing import Annotated, Optional
@@ -72,12 +72,14 @@ class Tracking(Base):
     latitud = Column(Float, nullable=False)
     longitud = Column(Float, nullable=False)
     id_android = Column(String, nullable=False)
+    comercio_id = Column(Integer, ForeignKey('comercios.id'), nullable=True)  # FASE 1
 
 # Modelo Pydantic para recibir datos desde el frontend
 class TrackingCreate(BaseModel):
     latitud: float
     longitud: float
     id_android: str
+    comercio_id: Optional[int] = None  # FASE 1 (opcional: no rompe a los clientes actuales)
 ###############  
 ###############  
 class Servicios_Trabajadores(Base):
@@ -164,6 +166,34 @@ class Usuario(Base):
     ##servicios_trabajadores = relationship("Servicios_Trabajadores", secondary="usuarios_servicios_trabajadores", back_populates='usuarios')
 
 #nuevos############### 28 / 3
+
+############## FASE 1 - COMERCIOS ##############
+class Comercio(Base):
+    __tablename__ = 'comercios'
+    id = Column(Integer, primary_key=True)
+    nombre = Column(String, nullable=False, unique=True)
+    whatsapp = Column(String)
+    direccion = Column(String)
+    localidad = Column(String)
+    latitud = Column(Float)
+    longitud = Column(Float)
+    activo = Column(Boolean, nullable=False, default=True)
+    creado = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class Comercio_Producto(Base):
+    """Qué producto (Trabajador) vende cada comercio y a qué precio (texto, como en servicios_trabajadores)."""
+    __tablename__ = 'comercios_productos'
+    id = Column(Integer, primary_key=True)
+    comercio_id = Column(Integer, ForeignKey('comercios.id'), nullable=False)
+    trabajador_id = Column(Integer, ForeignKey('trabajadores.id'), nullable=False)
+    precio = Column(String, nullable=True)
+    activo = Column(Boolean, nullable=False, default=True)
+    actualizado = Column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        UniqueConstraint('comercio_id', 'trabajador_id', name='uq_comercio_producto'),
+    )
+############## FIN FASE 1 - COMERCIOS ##############
 
 class TrabajadorUpdate(SQLModel):
     #id: int | None = None
@@ -1314,12 +1344,116 @@ async def crear_tracking(tracking: TrackingCreate, db: Session = Depends(get_db)
         latitud=tracking.latitud,
         longitud=tracking.longitud,
         id_android=tracking.id_android,
+        comercio_id=tracking.comercio_id,  # FASE 1
         fecha_hora=datetime.now(timezone.utc)  # Fecha calculada en backend
     )
     db.add(nuevo_tracking)
     db.commit()
     db.refresh(nuevo_tracking)
     return {"mensaje": "Tracking registrado", "id": nuevo_tracking.id}
+
+
+############## FASE 1 - ENDPOINTS NUEVOS (los anteriores no se tocaron) ##############
+
+# Comercios activos (para SelectorComercios)
+@app.get("/comercios/")
+def listar_comercios(db: Session = Depends(get_db)):
+    filas = (
+        db.query(Comercio.id, Comercio.nombre)
+        .filter(Comercio.activo.is_(True))
+        .order_by(Comercio.nombre)
+        .all()
+    )
+    return {"comercios": [{"id": f[0], "nombre": f[1]} for f in filas]}
+
+
+# Igual que /Servicios/ pero limitado a los rubros que vende ese comercio
+@app.get("/comercios/{comercio_id}/servicios/")
+async def servicios_de_comercio(
+    comercio_id: int,
+    q: Optional[str] = Query(default=None, min_length=1),
+    db: Session = Depends(get_db)
+):
+    if not q or not q.strip():
+        return {"RegLog": []}
+
+    texto_busqueda = q.strip()
+
+    prioridad = case(
+        (func.unaccent(Servicio.titulo).ilike(func.unaccent(f"{texto_busqueda}%")), 0),
+        else_=1
+    )
+
+    rubros_del_comercio = (
+        select(Servicios_Trabajadores.servicio_id)
+        .join(Comercio_Producto,
+              Comercio_Producto.trabajador_id == Servicios_Trabajadores.trabajador_id)
+        .where(Comercio_Producto.comercio_id == comercio_id,
+               Comercio_Producto.activo.is_(True))
+    )
+
+    stmt = (
+        select(Servicio.titulo)
+        .where(Servicio.id.in_(rubros_del_comercio))
+        .where(func.unaccent(Servicio.titulo).ilike(func.unaccent(f"%{texto_busqueda}%")))
+        .order_by(prioridad, Servicio.titulo.asc())
+        .limit(50)
+    )
+
+    resultados = db.execute(stmt).scalars().all()
+    return {"RegLog": resultados}
+
+
+# Igual que /Listo_trabajadoresPorServicio/ pero con el precio y el WhatsApp del comercio
+@app.get("/comercios/{comercio_id}/productos/{titulo_servicio}")
+def listar_productos_de_comercio(
+    comercio_id: int, titulo_servicio: str, db: Session = Depends(get_db)
+):
+    consulta = (
+        db.query(
+            Servicio.titulo,                                        # row[0]
+            Trabajador.id,                                          # row[1]
+            Trabajador.nombre,                                      # row[2]
+            Servicios_Trabajadores.penales,                         # row[3]
+            Servicios_Trabajadores.foto,                            # row[4]
+            Comercio.whatsapp,                                      # row[5] WhatsApp del comercio
+            func.coalesce(Comercio.latitud, Trabajador.latitud),    # row[6]
+            func.coalesce(Comercio.longitud, Trabajador.longitud),  # row[7]
+            Trabajador.token,                                       # row[8]
+            Comercio_Producto.precio,                               # row[9] precio del comercio
+        )
+        .join(Servicios_Trabajadores, Servicio.id == Servicios_Trabajadores.servicio_id)
+        .join(Trabajador, Trabajador.id == Servicios_Trabajadores.trabajador_id)
+        .join(Comercio_Producto, Comercio_Producto.trabajador_id == Trabajador.id)
+        .join(Comercio, Comercio.id == Comercio_Producto.comercio_id)
+        .filter(
+            Servicio.titulo == titulo_servicio,
+            Comercio.id == comercio_id,
+            Comercio.activo.is_(True),
+            Comercio_Producto.activo.is_(True),
+        )
+        .all()
+    )
+
+    resultado = [
+        {
+            "servicio": row[0],
+            "id": row[1],
+            "nombre": row[2],
+            "penales": row[3],
+            "foto": row[4],
+            "wsapp": row[5],
+            "Latitud": row[6],
+            "Longitud": row[7],
+            "token": row[8],
+            "precio": str(row[9]) if row[9] is not None else "0"
+        }
+        for row in consulta
+    ]
+
+    return {"trabajadores": resultado}
+
+############## FIN FASE 1 - ENDPOINTS NUEVOS ##############
 ###########F I N BackEnd #########################################from pydantic import BaseModel
 
 @app.get("/Usuarios")
