@@ -20,6 +20,9 @@ from fastapi import FastAPI, HTTPException, Depends, status
 from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, select, Select, DateTime
 from sqlalchemy import Boolean, UniqueConstraint  # FASE 1 (comercios)
 import re, unicodedata  # FASE 1 (búsqueda de rubros)
+import hashlib, hmac, secrets  # FASE 1 (panel del comercio)
+from datetime import timedelta  # FASE 1 (panel del comercio)
+from fastapi import Header  # FASE 1 (panel del comercio)
 from sqlalchemy.orm import declarative_base, relationship, joinedload
 from sqlalchemy.schema import PrimaryKeyConstraint
 from typing import Annotated, Optional
@@ -180,6 +183,11 @@ class Comercio(Base):
     longitud = Column(Float)
     activo = Column(Boolean, nullable=False, default=True)
     creado = Column(DateTime(timezone=True), server_default=func.now())
+    # Panel del comercio: solo se guarda el hash de la clave, nunca la clave
+    clave_hash = Column(String)
+    clave_sal = Column(String)
+    intentos_fallidos = Column(Integer, nullable=False, default=0)
+    bloqueado_hasta = Column(DateTime(timezone=True))
 
 
 class Comercio_Producto(Base):
@@ -191,9 +199,20 @@ class Comercio_Producto(Base):
     precio = Column(String, nullable=True)
     activo = Column(Boolean, nullable=False, default=True)
     actualizado = Column(DateTime(timezone=True), server_default=func.now())
+    # Si están vacías se usa la descripción/foto compartida de servicios_trabajadores
+    descripcion = Column(String)
+    foto = Column(String)
     __table_args__ = (
         UniqueConstraint('comercio_id', 'trabajador_id', name='uq_comercio_producto'),
     )
+class Comercio_Sesion(Base):
+    """Sesión del panel del comercio (se guarda solo el hash del token)."""
+    __tablename__ = 'comercios_sesiones'
+    id = Column(Integer, primary_key=True)
+    comercio_id = Column(Integer, ForeignKey('comercios.id'), nullable=False)
+    token_hash = Column(String, nullable=False, unique=True)
+    creada = Column(DateTime(timezone=True), server_default=func.now())
+    expira = Column(DateTime(timezone=True), nullable=False)
 ############## FIN FASE 1 - COMERCIOS ##############
 
 class TrabajadorUpdate(SQLModel):
@@ -1401,7 +1420,8 @@ def servicios_de_comercio(
         return {"RegLog": [], "detalle": {}}
 
     filas = (
-        db.query(Servicio.titulo, Trabajador.nombre, Servicios_Trabajadores.penales)
+        db.query(Servicio.titulo, Trabajador.nombre,
+                 func.coalesce(Comercio_Producto.descripcion, Servicios_Trabajadores.penales))
         .join(Servicios_Trabajadores, Servicio.id == Servicios_Trabajadores.servicio_id)
         .join(Trabajador, Trabajador.id == Servicios_Trabajadores.trabajador_id)
         .join(Comercio_Producto, Comercio_Producto.trabajador_id == Trabajador.id)
@@ -1445,8 +1465,8 @@ def listar_productos_de_comercio(
             Servicio.titulo,                                        # row[0]
             Trabajador.id,                                          # row[1]
             Trabajador.nombre,                                      # row[2]
-            Servicios_Trabajadores.penales,                         # row[3]
-            Servicios_Trabajadores.foto,                            # row[4]
+            func.coalesce(Comercio_Producto.descripcion, Servicios_Trabajadores.penales),  # row[3]
+            func.coalesce(Comercio_Producto.foto, Servicios_Trabajadores.foto),            # row[4]
             Comercio.whatsapp,                                      # row[5] WhatsApp del comercio
             func.coalesce(Comercio.latitud, Trabajador.latitud),    # row[6]
             func.coalesce(Comercio.longitud, Trabajador.longitud),  # row[7]
@@ -1483,6 +1503,255 @@ def listar_productos_de_comercio(
     ]
 
     return {"trabajadores": resultado}
+
+############## FASE 1 - PANEL DEL COMERCIO (propietario) ##############
+_CLAVE_ITER = 200_000
+_MAX_FOTO_BYTES = 6 * 1024 * 1024
+
+
+def _normalizar_clave(clave: str) -> str:
+    return re.sub(r"[\s-]", "", clave or "").upper()
+
+
+def _hash_clave(clave: str, sal_hex: str) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256", _normalizar_clave(clave).encode("utf-8"), bytes.fromhex(sal_hex), _CLAVE_ITER
+    ).hex()
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+class PropietarioLogin(BaseModel):
+    comercio_id: int
+    clave: str
+
+
+class PropietarioProductoUpdate(BaseModel):
+    descripcion: Optional[str] = None
+    precio: Optional[str] = None
+
+
+def comercio_actual(
+    authorization: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+) -> Comercio:
+    """Identifica al comercio por el token de su sesión (encabezado Authorization: Bearer ...)."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Sesión no válida")
+    token = authorization[7:].strip()
+    ahora = datetime.now(timezone.utc)
+    sesion = (
+        db.query(Comercio_Sesion)
+        .filter(Comercio_Sesion.token_hash == _hash_token(token), Comercio_Sesion.expira > ahora)
+        .first()
+    )
+    if not sesion:
+        raise HTTPException(status_code=401, detail="Sesión vencida")
+    comercio = (
+        db.query(Comercio)
+        .filter(Comercio.id == sesion.comercio_id, Comercio.activo.is_(True))
+        .first()
+    )
+    if not comercio:
+        raise HTTPException(status_code=401, detail="Sesión no válida")
+    return comercio
+
+
+@app.post("/propietario/login")
+def propietario_login(datos: PropietarioLogin, db: Session = Depends(get_db)):
+    ahora = datetime.now(timezone.utc)
+    comercio = (
+        db.query(Comercio)
+        .filter(Comercio.id == datos.comercio_id, Comercio.activo.is_(True))
+        .first()
+    )
+    if not comercio or not comercio.clave_hash or not comercio.clave_sal:
+        raise HTTPException(status_code=401, detail="Comercio o clave incorrectos")
+
+    if comercio.bloqueado_hasta and comercio.bloqueado_hasta > ahora:
+        raise HTTPException(status_code=429, detail="Demasiados intentos. Probá de nuevo en unos minutos.")
+
+    calculado = _hash_clave(datos.clave, comercio.clave_sal)
+    if not hmac.compare_digest(calculado, comercio.clave_hash):
+        comercio.intentos_fallidos = (comercio.intentos_fallidos or 0) + 1
+        if comercio.intentos_fallidos >= 5:
+            comercio.bloqueado_hasta = ahora + timedelta(minutes=15)
+            comercio.intentos_fallidos = 0
+        db.commit()
+        raise HTTPException(status_code=401, detail="Comercio o clave incorrectos")
+
+    comercio.intentos_fallidos = 0
+    comercio.bloqueado_hasta = None
+    db.query(Comercio_Sesion).filter(Comercio_Sesion.expira < ahora).delete()
+    token = secrets.token_urlsafe(32)
+    db.add(Comercio_Sesion(
+        comercio_id=comercio.id,
+        token_hash=_hash_token(token),
+        expira=ahora + timedelta(hours=12),
+    ))
+    db.commit()
+    return {"token": token, "comercio": {"id": comercio.id, "nombre": comercio.nombre}}
+
+
+@app.post("/propietario/logout")
+def propietario_logout(
+    authorization: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        db.query(Comercio_Sesion).filter(Comercio_Sesion.token_hash == _hash_token(token)).delete()
+        db.commit()
+    return {"ok": True}
+
+
+@app.get("/propietario/productos")
+def propietario_productos(
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    filas = (
+        db.query(
+            Trabajador.id,                                                                   # 0
+            Trabajador.nombre,                                                               # 1
+            Servicio.titulo,                                                                 # 2
+            func.coalesce(Comercio_Producto.descripcion, Servicios_Trabajadores.penales),    # 3
+            Comercio_Producto.precio,                                                        # 4
+            func.coalesce(Comercio_Producto.foto, Servicios_Trabajadores.foto),              # 5
+            Comercio_Producto.foto,                                                          # 6 foto propia
+        )
+        .select_from(Comercio_Producto)
+        .join(Trabajador, Trabajador.id == Comercio_Producto.trabajador_id)
+        .join(Servicios_Trabajadores, Servicios_Trabajadores.trabajador_id == Trabajador.id)
+        .join(Servicio, Servicio.id == Servicios_Trabajadores.servicio_id)
+        .filter(Comercio_Producto.comercio_id == comercio.id, Comercio_Producto.activo.is_(True))
+        .order_by(Servicio.titulo, Trabajador.nombre)
+        .all()
+    )
+    return {
+        "comercio": {"id": comercio.id, "nombre": comercio.nombre},
+        "productos": [
+            {
+                "id": f[0],
+                "nombre": f[1],
+                "rubro": f[2],
+                "descripcion": f[3] or "",
+                "precio": f[4] or "",
+                "foto": f[5] or "",
+                "foto_propia": bool(f[6]),
+            }
+            for f in filas
+        ],
+    }
+
+
+def _producto_del_comercio(db: Session, comercio: Comercio, trabajador_id: int) -> Comercio_Producto:
+    cp = (
+        db.query(Comercio_Producto)
+        .filter(
+            Comercio_Producto.comercio_id == comercio.id,
+            Comercio_Producto.trabajador_id == trabajador_id,
+            Comercio_Producto.activo.is_(True),
+        )
+        .first()
+    )
+    if not cp:
+        raise HTTPException(status_code=404, detail="Producto no encontrado en tu comercio")
+    return cp
+
+
+@app.put("/propietario/productos/{trabajador_id}")
+def propietario_actualizar_producto(
+    trabajador_id: int,
+    datos: PropietarioProductoUpdate,
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    cp = _producto_del_comercio(db, comercio, trabajador_id)
+
+    if datos.precio is not None:
+        precio = datos.precio.strip().replace(",", ".")
+        if not re.fullmatch(r"\d{1,9}(\.\d{1,2})?", precio):
+            raise HTTPException(status_code=422, detail="El precio debe ser un número, por ejemplo 1500 o 1500,50")
+        cp.precio = precio
+
+    if datos.descripcion is not None:
+        descripcion = re.sub(r"\s+", " ", datos.descripcion).strip()
+        if not descripcion:
+            raise HTTPException(status_code=422, detail="La descripción no puede estar vacía")
+        if len(descripcion) > 300:
+            raise HTTPException(status_code=422, detail="La descripción puede tener hasta 300 caracteres")
+        cp.descripcion = descripcion
+
+    cp.actualizado = datetime.now(timezone.utc)
+    db.commit()
+    return {"ok": True, "precio": cp.precio or "", "descripcion": cp.descripcion or ""}
+
+
+def _configurar_cloudinary():
+    nombre = os.getenv("CLOUDINARY_CLOUD_NAME")
+    clave = os.getenv("CLOUDINARY_API_KEY")
+    secreto = os.getenv("CLOUDINARY_API_SECRET")
+    if not (nombre and clave and secreto):
+        raise HTTPException(status_code=503, detail="El servicio de fotos no está configurado")
+    cloudinary.config(cloud_name=nombre, api_key=clave, api_secret=secreto, secure=True)
+
+
+def _public_id_desde_url(url: str) -> Optional[str]:
+    m = re.search(r"/upload/(?:v\d+/)?(.+?)(?:\.[A-Za-z0-9]+)?$", url or "")
+    return m.group(1) if m else None
+
+
+@app.post("/propietario/productos/{trabajador_id}/foto")
+def propietario_subir_foto(
+    trabajador_id: int,
+    file: UploadFile = File(...),
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    cp = _producto_del_comercio(db, comercio, trabajador_id)
+
+    if file.content_type not in ("image/jpeg", "image/png", "image/webp"):
+        raise HTTPException(status_code=415, detail="La foto debe ser JPG, PNG o WEBP")
+    contenido = file.file.read(_MAX_FOTO_BYTES + 1)
+    if len(contenido) > _MAX_FOTO_BYTES:
+        raise HTTPException(status_code=413, detail="La foto es demasiado grande (máximo 6 MB)")
+
+    _configurar_cloudinary()
+    try:
+        resultado = cloudinary.uploader.upload(
+            contenido,
+            folder=f"comercios/{comercio.id}",
+            resource_type="image",
+            transformation=[{"width": 1000, "height": 1000, "crop": "limit", "quality": "auto"}],
+        )
+    except Exception as e:
+        print("Error subiendo foto a Cloudinary:", e)
+        raise HTTPException(status_code=502, detail="No se pudo subir la foto. Probá de nuevo.")
+
+    url = resultado.get("secure_url")
+    if not url:
+        raise HTTPException(status_code=502, detail="No se pudo subir la foto. Probá de nuevo.")
+
+    anterior = cp.foto
+    cp.foto = url
+    cp.actualizado = datetime.now(timezone.utc)
+    db.commit()
+
+    # Se borra la foto anterior solo si era de este comercio (las compartidas no se tocan)
+    if anterior and f"/comercios/{comercio.id}/" in anterior:
+        public_id = _public_id_desde_url(anterior)
+        if public_id:
+            try:
+                cloudinary.uploader.destroy(public_id, invalidate=True)
+            except Exception as e:
+                print("No se pudo borrar la foto anterior:", e)
+
+    return {"foto": url}
+
+############## FIN FASE 1 - PANEL DEL COMERCIO ##############
 
 ############## FIN FASE 1 - ENDPOINTS NUEVOS ##############
 ###########F I N BackEnd #########################################from pydantic import BaseModel
