@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Depends, status
 from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, select, Select, DateTime
 from sqlalchemy import Boolean, UniqueConstraint  # FASE 1 (comercios)
+import re, unicodedata  # FASE 1 (búsqueda de rubros)
 from sqlalchemy.orm import declarative_base, relationship, joinedload
 from sqlalchemy.schema import PrimaryKeyConstraint
 from typing import Annotated, Optional
@@ -1367,41 +1368,71 @@ def listar_comercios(db: Session = Depends(get_db)):
     return {"comercios": [{"id": f[0], "nombre": f[1]} for f in filas]}
 
 
-# Igual que /Servicios/ pero limitado a los rubros que vende ese comercio
+# Rubros que vende un comercio, buscados por: palabras del rubro, y (desde 2 letras)
+# nombre o descripción de sus productos. Devuelve "RegLog" (como /Servicios/) y,
+# cuando el rubro apareció por un producto, "detalle" con el producto que coincidió.
+_CONECTORES = {"y", "e", "o", "u", "de", "del", "la", "las", "el", "los", "con", "para", "en", "a", "al", "por", "sin"}
+
+
+def _norm(texto) -> str:
+    t = unicodedata.normalize("NFD", texto or "")
+    return "".join(c for c in t if unicodedata.category(c) != "Mn").lower()
+
+
+def _palabras(texto):
+    return [p for p in re.split(r"[^a-z0-9]+", _norm(texto)) if p and p not in _CONECTORES]
+
+
+def _coincide(texto, buscado: str) -> bool:
+    """El texto buscado es el comienzo de alguna palabra (sin contar conectores)."""
+    if " " in buscado:
+        return re.search(r"(^|[^a-z0-9])" + re.escape(buscado), _norm(texto)) is not None
+    return any(p.startswith(buscado) for p in _palabras(texto))
+
+
 @app.get("/comercios/{comercio_id}/servicios/")
-async def servicios_de_comercio(
+def servicios_de_comercio(
     comercio_id: int,
     q: Optional[str] = Query(default=None, min_length=1),
     db: Session = Depends(get_db)
 ):
-    if not q or not q.strip():
-        return {"RegLog": []}
+    buscado = re.sub(r"\s+", " ", _norm(q)).strip() if q else ""
+    if not buscado:
+        return {"RegLog": [], "detalle": {}}
 
-    texto_busqueda = q.strip()
-
-    prioridad = case(
-        (func.unaccent(Servicio.titulo).ilike(func.unaccent(f"{texto_busqueda}%")), 0),
-        else_=1
+    filas = (
+        db.query(Servicio.titulo, Trabajador.nombre, Servicios_Trabajadores.penales)
+        .join(Servicios_Trabajadores, Servicio.id == Servicios_Trabajadores.servicio_id)
+        .join(Trabajador, Trabajador.id == Servicios_Trabajadores.trabajador_id)
+        .join(Comercio_Producto, Comercio_Producto.trabajador_id == Trabajador.id)
+        .filter(
+            Comercio_Producto.comercio_id == comercio_id,
+            Comercio_Producto.activo.is_(True),
+        )
+        .all()
     )
 
-    rubros_del_comercio = (
-        select(Servicios_Trabajadores.servicio_id)
-        .join(Comercio_Producto,
-              Comercio_Producto.trabajador_id == Servicios_Trabajadores.trabajador_id)
-        .where(Comercio_Producto.comercio_id == comercio_id,
-               Comercio_Producto.activo.is_(True))
-    )
+    prioridad = {}   # rubro -> 0 empieza igual, 1 palabra del rubro, 2 por un producto
+    detalle = {}     # rubro -> producto que coincidió (solo si apareció por un producto)
 
-    stmt = (
-        select(Servicio.titulo)
-        .where(Servicio.id.in_(rubros_del_comercio))
-        .where(func.unaccent(Servicio.titulo).ilike(func.unaccent(f"%{texto_busqueda}%")))
-        .order_by(prioridad, Servicio.titulo.asc())
-        .limit(50)
-    )
+    for titulo, nombre, descripcion in filas:
+        if _norm(titulo).startswith(buscado):
+            prioridad[titulo] = 0
+        elif _coincide(titulo, buscado):
+            prioridad[titulo] = min(prioridad.get(titulo, 1), 1)
+        elif len(buscado) >= 2 and titulo not in detalle and (
+            _coincide(descripcion, buscado) or _coincide(nombre, buscado)
+        ):
+            prioridad.setdefault(titulo, 2)
+            if prioridad[titulo] == 2:
+                texto = re.sub(r"\s*\([^()]*\)\s*$", "", descripcion or "")
+                detalle[titulo] = f"{nombre} · {texto}" if texto else nombre
 
-    resultados = db.execute(stmt).scalars().all()
-    return {"RegLog": resultados}
+    rubros = sorted(prioridad, key=lambda t: (prioridad[t], t))[:50]
+    return {
+        "RegLog": rubros,
+        "detalle": {t: detalle[t] for t in rubros if prioridad[t] == 2 and t in detalle},
+    }
 
 
 # Igual que /Listo_trabajadoresPorServicio/ pero con el precio y el WhatsApp del comercio
