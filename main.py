@@ -21,6 +21,8 @@ from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey
 from sqlalchemy import Boolean, UniqueConstraint  # FASE 1 (comercios)
 import re, unicodedata  # FASE 1 (búsqueda de rubros)
 import hashlib, hmac, secrets  # FASE 1 (panel del comercio)
+from decimal import Decimal  # FASE 2 (pedidos)
+from sqlalchemy import Numeric  # FASE 2 (pedidos)
 from datetime import timedelta  # FASE 1 (panel del comercio)
 from fastapi import Header  # FASE 1 (panel del comercio)
 from sqlalchemy.orm import declarative_base, relationship, joinedload
@@ -77,6 +79,7 @@ class Tracking(Base):
     longitud = Column(Float, nullable=False)
     id_android = Column(String, nullable=False)
     comercio_id = Column(Integer, ForeignKey('comercios.id'), nullable=True)  # FASE 1
+    pedido_id = Column(Integer, ForeignKey('pedidos.id'), nullable=True)  # FASE 2
 
 # Modelo Pydantic para recibir datos desde el frontend
 class TrackingCreate(BaseModel):
@@ -154,6 +157,7 @@ class Opinion(Base):
     comentario = Column(String, nullable=False)
     calificacion = Column(Integer, nullable=False)  # Valor de 1 a 5, por ejemplo
     fecha = Column(DateTime, default=datetime.now(timezone.utc))
+    comercio_id = Column(Integer, ForeignKey('comercios.id'), nullable=True)  # FASE 2: opinión sobre el comercio
     #### para ver opiniones es lo que sigue
 
 
@@ -213,6 +217,31 @@ class Comercio_Sesion(Base):
     token_hash = Column(String, nullable=False, unique=True)
     creada = Column(DateTime(timezone=True), server_default=func.now())
     expira = Column(DateTime(timezone=True), nullable=False)
+class Pedido(Base):
+    __tablename__ = 'pedidos'
+    id = Column(Integer, primary_key=True)
+    comercio_id = Column(Integer, ForeignKey('comercios.id'), nullable=False)
+    fecha_hora = Column(DateTime(timezone=True), server_default=func.now())
+    id_android = Column(String, nullable=False)
+    latitud = Column(Float)
+    longitud = Column(Float)
+    total = Column(Numeric(14, 2), nullable=False)
+    estado = Column(String, nullable=False, default='INICIADO')
+
+
+class Pedido_Item(Base):
+    """Detalle del pedido: guarda nombre y precio del momento, para que no cambien si luego se editan."""
+    __tablename__ = 'pedido_items'
+    id = Column(Integer, primary_key=True)
+    pedido_id = Column(Integer, ForeignKey('pedidos.id'), nullable=False)
+    trabajador_id = Column(Integer)
+    servicio_id = Column(Integer)
+    rubro = Column(String)
+    nombre = Column(String)
+    descripcion = Column(String)
+    precio_unitario = Column(Numeric(12, 2), nullable=False)
+    cantidad = Column(Integer, nullable=False)
+    subtotal = Column(Numeric(14, 2), nullable=False)
 ############## FIN FASE 1 - COMERCIOS ##############
 
 class TrabajadorUpdate(SQLModel):
@@ -1409,15 +1438,41 @@ def _coincide(texto, buscado: str) -> bool:
     return any(p.startswith(buscado) for p in _palabras(texto))
 
 
+_RELLENO = _CONECTORES | {
+    "quiero", "busco", "buscando", "necesito", "dame", "hay", "tenes", "tienen", "comprar",
+    "pedir", "favor", "me", "un", "una", "unos", "unas", "lo", "mi", "algo", "queria", "quisiera",
+}
+
+
+def _tokens(buscado: str):
+    """Palabras de la búsqueda. En frases se descarta el relleno ("quiero", "busco", "de"...)."""
+    partes = buscado.split()
+    if len(partes) > 1:
+        utiles = [p for p in partes if p not in _RELLENO]
+        return utiles or partes
+    return partes
+
+
+def _todas(textos, tokens) -> bool:
+    """Cada palabra buscada es el comienzo de alguna palabra de los textos (en cualquier orden)."""
+    palabras = [p for t in textos for p in re.split(r"[^a-z0-9]+", _norm(t)) if p]
+    return all(any(w.startswith(tok) for w in palabras) for tok in tokens)
+
+
 @app.get("/comercios/{comercio_id}/servicios/")
 def servicios_de_comercio(
     comercio_id: int,
     q: Optional[str] = Query(default=None, min_length=1),
     db: Session = Depends(get_db)
 ):
-    buscado = re.sub(r"\s+", " ", _norm(q)).strip() if q else ""
+    buscado = re.sub(r"[^a-z0-9 ]+", " ", _norm(q)) if q else ""
+    buscado = re.sub(r"\s+", " ", buscado).strip()
     if not buscado:
         return {"RegLog": [], "detalle": {}}
+    tokens = _tokens(buscado)
+    if len(tokens) == 1:
+        buscado = tokens[0]   # "quiero yerba" -> "yerba"
+    varias = len(tokens) > 1
 
     filas = (
         db.query(Servicio.titulo, Trabajador.nombre,
@@ -1438,10 +1493,11 @@ def servicios_de_comercio(
     for titulo, nombre, descripcion in filas:
         if _norm(titulo).startswith(buscado):
             prioridad[titulo] = 0
-        elif _coincide(titulo, buscado):
+        elif (_todas([titulo], tokens) if varias else _coincide(titulo, buscado)):
             prioridad[titulo] = min(prioridad.get(titulo, 1), 1)
         elif len(buscado) >= 2 and titulo not in detalle and (
-            _coincide(descripcion, buscado) or _coincide(nombre, buscado)
+            _todas([titulo, nombre, descripcion], tokens) if varias
+            else (_coincide(descripcion, buscado) or _coincide(nombre, buscado))
         ):
             prioridad.setdefault(titulo, 2)
             if prioridad[titulo] == 2:
@@ -1752,6 +1808,200 @@ def propietario_subir_foto(
     return {"foto": url}
 
 ############## FIN FASE 1 - PANEL DEL COMERCIO ##############
+
+############## FASE 2 - PEDIDOS Y OPINIONES DEL COMERCIO ##############
+def _whatsapp_internacional(numero) -> Optional[str]:
+    """Formato que pide wa.me para Argentina: 549 + código de área + número (13 dígitos)."""
+    d = re.sub(r"\D", "", str(numero or ""))
+    if d.startswith("00"):
+        d = d[2:]
+    if len(d) == 13 and d.startswith("549"):
+        return d
+    if len(d) == 12 and d.startswith("54") and not d.startswith("549"):
+        return "549" + d[2:]
+    if len(d) == 10:
+        return "549" + d
+    if len(d) == 11 and d.startswith("0"):
+        return "549" + d[1:]
+    return None
+
+
+def _precio_a_decimal(texto) -> Decimal:
+    """Misma regla que usa la web: se quitan los caracteres que no son número, punto o signo."""
+    limpio = re.sub(r"[^0-9.\-]+", "", str(texto or ""))
+    try:
+        return Decimal(limpio)
+    except Exception:
+        return Decimal(0)
+
+
+class PedidoItemIn(BaseModel):
+    trabajador_id: int
+    cantidad: int
+
+
+class PedidoIn(BaseModel):
+    comercio_id: int
+    id_android: str
+    latitud: Optional[float] = None
+    longitud: Optional[float] = None
+    items: List[PedidoItemIn]
+
+
+@app.post("/pedidos/", status_code=status.HTTP_201_CREATED)
+def crear_pedido(datos: PedidoIn, db: Session = Depends(get_db)):
+    """Registra el pedido (con precios tomados del servidor) y devuelve el número y el WhatsApp del comercio."""
+    if not datos.items or len(datos.items) > 100:
+        raise HTTPException(status_code=422, detail="El pedido debe tener entre 1 y 100 productos")
+
+    comercio = (
+        db.query(Comercio)
+        .filter(Comercio.id == datos.comercio_id, Comercio.activo.is_(True))
+        .first()
+    )
+    if not comercio:
+        raise HTTPException(status_code=404, detail="Comercio no encontrado")
+
+    whatsapp = _whatsapp_internacional(comercio.whatsapp)
+    if not whatsapp:
+        raise HTTPException(status_code=409, detail="Este comercio todavía no tiene un WhatsApp válido cargado")
+
+    cantidades = {}
+    for it in datos.items:
+        if it.cantidad < 1 or it.cantidad > 99:
+            raise HTTPException(status_code=422, detail="La cantidad de cada producto debe estar entre 1 y 99")
+        cantidades[it.trabajador_id] = min(99, cantidades.get(it.trabajador_id, 0) + it.cantidad)
+
+    filas = (
+        db.query(
+            Trabajador.id,                                                                  # 0
+            Trabajador.nombre,                                                              # 1
+            Servicio.id,                                                                    # 2
+            Servicio.titulo,                                                                # 3
+            func.coalesce(Comercio_Producto.descripcion, Servicios_Trabajadores.penales),   # 4
+            Comercio_Producto.precio,                                                       # 5
+        )
+        .select_from(Comercio_Producto)
+        .join(Trabajador, Trabajador.id == Comercio_Producto.trabajador_id)
+        .join(Servicios_Trabajadores, Servicios_Trabajadores.trabajador_id == Trabajador.id)
+        .join(Servicio, Servicio.id == Servicios_Trabajadores.servicio_id)
+        .filter(
+            Comercio_Producto.comercio_id == comercio.id,
+            Comercio_Producto.activo.is_(True),
+            Comercio_Producto.trabajador_id.in_(list(cantidades.keys())),
+        )
+        .all()
+    )
+    por_id = {f[0]: f for f in filas}
+    if any(tid not in por_id for tid in cantidades):
+        raise HTTPException(status_code=409, detail="Algunos productos ya no están disponibles en este comercio")
+
+    total = Decimal(0)
+    detalle = []
+    for tid, cantidad in cantidades.items():
+        f = por_id[tid]
+        precio = _precio_a_decimal(f[5])
+        subtotal = precio * cantidad
+        total += subtotal
+        detalle.append((f, precio, cantidad, subtotal))
+
+    pedido = Pedido(
+        comercio_id=comercio.id,
+        id_android=(datos.id_android or "")[:200],
+        latitud=datos.latitud,
+        longitud=datos.longitud,
+        total=total,
+        estado="INICIADO",
+    )
+    db.add(pedido)
+    db.flush()  # para conocer el número de pedido
+
+    for f, precio, cantidad, subtotal in detalle:
+        db.add(Pedido_Item(
+            pedido_id=pedido.id, trabajador_id=f[0], servicio_id=f[2], rubro=f[3],
+            nombre=f[1], descripcion=f[4], precio_unitario=precio, cantidad=cantidad, subtotal=subtotal,
+        ))
+
+    # Registro de tracking, como antes, ahora vinculado al pedido
+    db.add(Tracking(
+        latitud=datos.latitud or 0.0,
+        longitud=datos.longitud or 0.0,
+        id_android=(datos.id_android or "")[:200],
+        comercio_id=comercio.id,
+        pedido_id=pedido.id,
+        fecha_hora=datetime.now(timezone.utc),
+    ))
+    db.commit()
+
+    return {
+        "numero": pedido.id,
+        "comercio": comercio.nombre,
+        "whatsapp": whatsapp,
+        "total": float(total),
+        "items": [
+            {
+                "id": f[0],
+                "nombre": f[1],
+                "cantidad": cantidad,
+                "precio_unitario": float(precio),
+                "subtotal": float(subtotal),
+            }
+            for f, precio, cantidad, subtotal in detalle
+        ],
+    }
+
+
+class OpinionComercioIn(BaseModel):
+    comentario: str
+    calificacion: int
+
+
+@app.get("/comercios/{comercio_id}/opiniones")
+def opiniones_del_comercio(comercio_id: int, db: Session = Depends(get_db)):
+    filas = (
+        db.query(Opinion.id, Opinion.comentario, Opinion.calificacion, Opinion.fecha)
+        .filter(Opinion.comercio_id == comercio_id)
+        .order_by(Opinion.id.desc())
+        .limit(200)
+        .all()
+    )
+    return [
+        {"id": f[0], "comentario": f[1], "calificacion": f[2],
+         "fecha": f[3].isoformat() if f[3] else None}
+        for f in filas
+    ]
+
+
+@app.post("/comercios/{comercio_id}/opiniones", status_code=status.HTTP_201_CREATED)
+def crear_opinion_del_comercio(
+    comercio_id: int, datos: OpinionComercioIn, db: Session = Depends(get_db)
+):
+    comentario = re.sub(r"\s+", " ", datos.comentario or "").strip()
+    if not comentario or len(comentario) > 500:
+        raise HTTPException(status_code=422, detail="El comentario debe tener entre 1 y 500 caracteres")
+    if not (0 <= datos.calificacion <= 10):
+        raise HTTPException(status_code=422, detail="La calificación debe estar entre 0 y 10")
+
+    comercio = (
+        db.query(Comercio.id)
+        .filter(Comercio.id == comercio_id, Comercio.activo.is_(True))
+        .first()
+    )
+    if not comercio:
+        raise HTTPException(status_code=404, detail="Comercio no encontrado")
+
+    nueva = Opinion(
+        comercio_id=comercio_id,
+        trabajador_id=None,
+        comentario=comentario,
+        calificacion=datos.calificacion,
+        fecha=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(nueva)
+    db.commit()
+    return {"mensaje": "Opinión registrada con éxito", "id": nueva.id}
+
+############## FIN FASE 2 - PEDIDOS Y OPINIONES DEL COMERCIO ##############
 
 ############## FIN FASE 1 - ENDPOINTS NUEVOS ##############
 ###########F I N BackEnd #########################################from pydantic import BaseModel
