@@ -1515,20 +1515,26 @@ def servicios_de_comercio(
 
     prioridad = {}   # rubro -> 0 empieza igual, 1 palabra del rubro, 2 por un producto
     detalle = {}     # rubro -> producto que coincidió (solo si apareció por un producto)
+    por_nombre = set()  # rubros cuyo detalle ya es un producto que coincide por su NOMBRE
 
     for titulo, nombre, descripcion in filas:
         if _norm(titulo).startswith(buscado):
             prioridad[titulo] = 0
         elif (_todas([titulo], tokens) if varias else _coincide(titulo, buscado)):
             prioridad[titulo] = min(prioridad.get(titulo, 1), 1)
-        elif titulo not in detalle and (
-            _todas([titulo, nombre, descripcion], tokens) if varias
-            else (_coincide(descripcion, buscado) or _coincide(nombre, buscado))
-        ):
-            prioridad.setdefault(titulo, 2)
-            if prioridad[titulo] == 2:
-                texto = re.sub(r"\s*\([^()]*\)\s*$", "", descripcion or "")
-                detalle[titulo] = f"{nombre} · {texto}" if texto else nombre
+        else:
+            en_nombre = _todas([nombre], tokens) if varias else _coincide(nombre, buscado)
+            en_algo = en_nombre or (
+                _todas([titulo, nombre, descripcion], tokens) if varias else _coincide(descripcion, buscado)
+            )
+            # Se muestra de ejemplo un producto que coincida por el nombre antes que por la descripción
+            if en_algo and titulo not in por_nombre and (en_nombre or titulo not in detalle):
+                prioridad.setdefault(titulo, 2)
+                if prioridad[titulo] == 2:
+                    texto = re.sub(r"\s*\([^()]*\)\s*$", "", descripcion or "")
+                    detalle[titulo] = f"{nombre} · {texto}" if texto else nombre
+                    if en_nombre:
+                        por_nombre.add(titulo)
 
     rubros = sorted(prioridad, key=lambda t: (prioridad[t], t))[:50]
     return {
