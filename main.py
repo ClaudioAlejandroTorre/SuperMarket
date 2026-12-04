@@ -1442,7 +1442,7 @@ def listar_comercios(db: Session = Depends(get_db)):
     return {"comercios": comercios}
 
 
-# Rubros que vende un comercio, buscados por: palabras del rubro, y (desde 2 letras)
+# Rubros que vende un comercio, buscados por: palabras del rubro, y (desde la 1.ª letra)
 # nombre o descripción de sus productos. Devuelve "RegLog" (como /Servicios/) y,
 # cuando el rubro apareció por un producto, "detalle" con el producto que coincidió.
 _CONECTORES = {"y", "e", "o", "u", "de", "del", "la", "las", "el", "los", "con", "para", "en", "a", "al", "por", "sin"}
@@ -1521,7 +1521,7 @@ def servicios_de_comercio(
             prioridad[titulo] = 0
         elif (_todas([titulo], tokens) if varias else _coincide(titulo, buscado)):
             prioridad[titulo] = min(prioridad.get(titulo, 1), 1)
-        elif len(buscado) >= 2 and titulo not in detalle and (
+        elif titulo not in detalle and (
             _todas([titulo, nombre, descripcion], tokens) if varias
             else (_coincide(descripcion, buscado) or _coincide(nombre, buscado))
         ):
