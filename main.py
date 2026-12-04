@@ -1796,16 +1796,233 @@ def propietario_subir_foto(
     cp.actualizado = datetime.now(timezone.utc)
     db.commit()
 
-    # Se borra la foto anterior solo si era de este comercio (las compartidas no se tocan)
-    if anterior and f"/comercios/{comercio.id}/" in anterior:
-        public_id = _public_id_desde_url(anterior)
-        if public_id:
-            try:
-                cloudinary.uploader.destroy(public_id, invalidate=True)
-            except Exception as e:
-                print("No se pudo borrar la foto anterior:", e)
+    # La foto reemplazada se borra de Cloudinary, salvo que otro registro todavía la use
+    foto_borrada = False
+    if anterior and anterior != url and not _foto_en_uso(db, anterior):
+        foto_borrada = _borrar_foto_cloudinary(anterior)
 
-    return {"foto": url}
+    return {"foto": url, "foto_anterior_borrada": foto_borrada}
+
+
+def _foto_en_uso(db: Session, url: str) -> bool:
+    """True si la foto todavía figura en algún registro (de cualquier comercio o del catálogo compartido)."""
+    if not url:
+        return False
+    return bool(
+        db.query(Comercio_Producto.id).filter(Comercio_Producto.foto == url).first()
+        or db.query(Servicios_Trabajadores.id).filter(Servicios_Trabajadores.foto == url).first()
+        or db.query(Trabajador.id).filter(Trabajador.foto == url).first()
+    )
+
+
+def _borrar_foto_cloudinary(url: str) -> bool:
+    """Borra la foto en Cloudinary. Si falla no corta nada: queda anotado en los Logs de Render."""
+    if not url or "cloudinary.com" not in url:
+        return False
+    public_id = _public_id_desde_url(url)
+    if not public_id:
+        print("No se pudo obtener el public_id de la foto:", url)
+        return False
+    try:
+        _configurar_cloudinary()
+        resultado = cloudinary.uploader.destroy(public_id, invalidate=True)
+        print(f"🗑️ Cloudinary destroy {public_id} -> {resultado}")
+        return resultado.get("result") == "ok"
+    except Exception as e:
+        print("No se pudo borrar la foto en Cloudinary:", e)
+        return False
+
+
+# ETAPA 2: el comercio deja de vender un producto.
+# Solo se borra la fila de ESTE comercio en comercios_productos y su foto propia.
+# No se tocan servicios, trabajadores ni servicios_trabajadores (son compartidas),
+# ni los pedidos ya hechos (guardan nombre y precio del momento).
+@app.delete("/propietario/productos/{trabajador_id}")
+def propietario_borrar_producto(
+    trabajador_id: int,
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    cp = (
+        db.query(Comercio_Producto)
+        .filter(
+            Comercio_Producto.comercio_id == comercio.id,
+            Comercio_Producto.trabajador_id == trabajador_id,
+        )
+        .first()
+    )
+    if not cp:
+        raise HTTPException(status_code=404, detail="Producto no encontrado en tu comercio")
+
+    foto_propia = cp.foto
+    db.delete(cp)
+    db.commit()
+
+    # La foto del comercio se borra de Cloudinary, salvo que otro registro todavía la use
+    # (por ejemplo, la foto compartida del catálogo). Si falla, el producto igual queda dado de baja.
+    foto_borrada = False
+    if foto_propia and not _foto_en_uso(db, foto_propia):
+        foto_borrada = _borrar_foto_cloudinary(foto_propia)
+
+    return {"ok": True, "foto_borrada": foto_borrada}
+
+
+# ETAPA 2: alta de productos desde el panel del comercio.
+# - Producto que ya existe en el catálogo (trabajadores + servicios_trabajadores):
+#   solo se agrega (o se reactiva) la fila del comercio en comercios_productos.
+# - Producto nuevo: se crea en el catálogo con el rubro elegido y después se agrega al comercio.
+class PropietarioProductoAlta(BaseModel):
+    servicio_id: int
+    trabajador_id: Optional[int] = None   # producto del catálogo
+    nombre: Optional[str] = None          # producto nuevo
+    descripcion: str
+    precio: str
+
+
+def _validar_precio(texto: str) -> str:
+    precio = (texto or "").strip().replace(",", ".")
+    if not re.fullmatch(r"\d{1,9}(\.\d{1,2})?", precio):
+        raise HTTPException(status_code=422, detail="El precio debe ser un número, por ejemplo 1500 o 1500,50")
+    return precio
+
+
+def _validar_descripcion(texto: str) -> str:
+    descripcion = re.sub(r"\s+", " ", texto or "").strip()
+    if not descripcion:
+        raise HTTPException(status_code=422, detail="La descripción no puede estar vacía")
+    if len(descripcion) > 300:
+        raise HTTPException(status_code=422, detail="La descripción puede tener hasta 300 caracteres")
+    return descripcion
+
+
+@app.get("/propietario/catalogo/rubros")
+def propietario_rubros(
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    filas = db.query(Servicio.id, Servicio.titulo).order_by(Servicio.titulo).all()
+    return {"rubros": [{"id": f[0], "titulo": f[1]} for f in filas]}
+
+
+@app.get("/propietario/catalogo/{servicio_id}")
+def propietario_catalogo(
+    servicio_id: int,
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    vendidos = {
+        f[0]
+        for f in db.query(Comercio_Producto.trabajador_id)
+        .filter(Comercio_Producto.comercio_id == comercio.id, Comercio_Producto.activo.is_(True))
+        .all()
+    }
+    filas = (
+        db.query(Trabajador.id, Trabajador.nombre, Servicios_Trabajadores.penales, Servicios_Trabajadores.foto)
+        .join(Servicios_Trabajadores, Servicios_Trabajadores.trabajador_id == Trabajador.id)
+        .filter(Servicios_Trabajadores.servicio_id == servicio_id)
+        .order_by(Trabajador.nombre)
+        .all()
+    )
+    return {
+        "productos": [
+            {
+                "id": f[0],
+                "nombre": f[1],
+                "descripcion": f[2] or "",
+                "foto": f[3] or "",
+                "ya_lo_vendo": f[0] in vendidos,
+            }
+            for f in filas
+        ]
+    }
+
+
+@app.post("/propietario/productos", status_code=status.HTTP_201_CREATED)
+def propietario_alta_producto(
+    datos: PropietarioProductoAlta,
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    servicio = db.query(Servicio).filter(Servicio.id == datos.servicio_id).first()
+    if not servicio:
+        raise HTTPException(status_code=404, detail="Rubro no encontrado")
+
+    precio = _validar_precio(datos.precio)
+    descripcion = _validar_descripcion(datos.descripcion)
+    trabajador_id = datos.trabajador_id
+
+    if trabajador_id is None:
+        # ---- Producto nuevo ----
+        nombre = re.sub(r"\s+", " ", datos.nombre or "").strip()
+        if not nombre or len(nombre) > 80:
+            raise HTTPException(status_code=422, detail="El nombre debe tener entre 1 y 80 caracteres")
+
+        # Si en ese rubro ya hay un producto con el mismo nombre, se usa ese (no se duplica)
+        mismos = (
+            db.query(Trabajador.id, Trabajador.nombre)
+            .join(Servicios_Trabajadores, Servicios_Trabajadores.trabajador_id == Trabajador.id)
+            .filter(Servicios_Trabajadores.servicio_id == servicio.id)
+            .all()
+        )
+        igual = next((tid for tid, n in mismos if _norm(n).strip() == _norm(nombre)), None)
+
+        if igual is not None:
+            trabajador_id = igual
+        else:
+            # Se bloquea la tabla un instante para calcular el próximo id sin choques
+            db.execute(text("LOCK TABLE trabajadores IN SHARE ROW EXCLUSIVE MODE"))
+            nuevo_id = (db.query(func.max(Trabajador.id)).scalar() or 0) + 1
+            # dni, wsapp y token ya no se usan: van vacíos (dni y wsapp no admiten nulo en la tabla)
+            db.add(Trabajador(
+                id=nuevo_id, nombre=nombre, dni="", correoElec="",
+                direccion=comercio.direccion or "", localidad=comercio.localidad or "",
+                latitud=comercio.latitud, longitud=comercio.longitud,
+                wsapp="", foto="", penales=descripcion, token=None,
+            ))
+            db.flush()
+            db.add(Servicios_Trabajadores(
+                id=servicio.id * 1000 + nuevo_id, servicio_id=servicio.id, trabajador_id=nuevo_id,
+                foto="", penales=descripcion, precio=precio,
+            ))
+            db.flush()
+            # Si la tabla tiene secuencia, se adelanta para que AppPropietario no choque con este id
+            db.execute(text(
+                "SELECT setval(pg_get_serial_sequence('trabajadores', 'id'), (SELECT MAX(id) FROM trabajadores))"
+            ))
+            trabajador_id = nuevo_id
+    else:
+        # ---- Producto del catálogo ----
+        relacion = (
+            db.query(Servicios_Trabajadores)
+            .filter(
+                Servicios_Trabajadores.servicio_id == servicio.id,
+                Servicios_Trabajadores.trabajador_id == trabajador_id,
+            )
+            .first()
+        )
+        if not relacion:
+            raise HTTPException(status_code=404, detail="Ese producto no pertenece al rubro elegido")
+
+    cp = (
+        db.query(Comercio_Producto)
+        .filter(Comercio_Producto.comercio_id == comercio.id, Comercio_Producto.trabajador_id == trabajador_id)
+        .first()
+    )
+    if cp and cp.activo:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Ese producto ya está en tu comercio")
+    if cp:
+        cp.activo = True
+        cp.precio = precio
+        cp.descripcion = descripcion
+        cp.actualizado = datetime.now(timezone.utc)
+    else:
+        db.add(Comercio_Producto(
+            comercio_id=comercio.id, trabajador_id=trabajador_id,
+            precio=precio, descripcion=descripcion, activo=True,
+        ))
+    db.commit()
+    return {"ok": True, "id": trabajador_id}
 
 ############## FIN FASE 1 - PANEL DEL COMERCIO ##############
 
