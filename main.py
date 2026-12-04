@@ -1421,16 +1421,25 @@ async def crear_tracking(tracking: TrackingCreate, db: Session = Depends(get_db)
 @app.get("/comercios/")
 def listar_comercios(db: Session = Depends(get_db)):
     filas = (
-        db.query(Comercio.id, Comercio.nombre, Comercio.whatsapp)
+        db.query(Comercio.id, Comercio.nombre, Comercio.whatsapp, Comercio.direccion, Comercio.localidad)
         .filter(Comercio.activo.is_(True))
         .order_by(Comercio.nombre)
         .all()
     )
-    # tiene_whatsapp: la web avisa antes de intentar un pedido a un comercio sin número
-    return {"comercios": [
-        {"id": f[0], "nombre": f[1], "tiene_whatsapp": _whatsapp_internacional(f[2]) is not None}
-        for f in filas
-    ]}
+    # tiene_whatsapp: la web avisa antes de intentar un pedido a un comercio sin número.
+    # whatsapp, direccion y localidad se muestran junto al nombre del comercio elegido.
+    comercios = []
+    for f in filas:
+        wa = _whatsapp_internacional(f[2])
+        comercios.append({
+            "id": f[0],
+            "nombre": f[1],
+            "tiene_whatsapp": wa is not None,
+            "whatsapp": wa or "",
+            "direccion": f[3] or "",
+            "localidad": f[4] or "",
+        })
+    return {"comercios": comercios}
 
 
 # Rubros que vende un comercio, buscados por: palabras del rubro, y (desde 2 letras)
