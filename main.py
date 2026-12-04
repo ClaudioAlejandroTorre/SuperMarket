@@ -1856,7 +1856,25 @@ def propietario_borrar_producto(
 
     foto_propia = cp.foto
     db.delete(cp)
+    db.flush()
+
+    # Si el producto fue creado desde el panel (dni vacío) y ningún comercio lo vende,
+    # se borra también del catálogo. Los 112 originales (dni 20.000.000+) no se tocan.
+    quedan = db.query(Comercio_Producto.id).filter(Comercio_Producto.trabajador_id == trabajador_id).first()
+    trabajador = db.query(Trabajador).filter(Trabajador.id == trabajador_id).first()
+    fotos_catalogo = []
+    if not quedan and trabajador and (trabajador.dni or "").strip() == "":
+        relaciones = db.query(Servicios_Trabajadores).filter(Servicios_Trabajadores.trabajador_id == trabajador_id).all()
+        fotos_catalogo = [r.foto for r in relaciones if r.foto] + ([trabajador.foto] if trabajador.foto else [])
+        for r in relaciones:
+            db.delete(r)
+        db.flush()
+        db.delete(trabajador)
     db.commit()
+
+    for url in fotos_catalogo:
+        if url != foto_propia and not _foto_en_uso(db, url):
+            _borrar_foto_cloudinary(url)
 
     # La foto del comercio se borra de Cloudinary, salvo que otro registro todavía la use
     # (por ejemplo, la foto compartida del catálogo). Si falla, el producto igual queda dado de baja.
@@ -1872,7 +1890,8 @@ def propietario_borrar_producto(
 #   solo se agrega (o se reactiva) la fila del comercio en comercios_productos.
 # - Producto nuevo: se crea en el catálogo con el rubro elegido y después se agrega al comercio.
 class PropietarioProductoAlta(BaseModel):
-    servicio_id: int
+    servicio_id: Optional[int] = None     # rubro existente
+    rubro_nuevo: Optional[str] = None     # o rubro nuevo (se crea si no existe)
     trabajador_id: Optional[int] = None   # producto del catálogo
     nombre: Optional[str] = None          # producto nuevo
     descripcion: str
@@ -1900,7 +1919,16 @@ def propietario_rubros(
     comercio: Comercio = Depends(comercio_actual),
     db: Session = Depends(get_db),
 ):
-    filas = db.query(Servicio.id, Servicio.titulo).order_by(Servicio.titulo).all()
+    # Cada comercio es independiente: solo ve los rubros en los que ya tiene productos
+    filas = (
+        db.query(Servicio.id, Servicio.titulo)
+        .join(Servicios_Trabajadores, Servicios_Trabajadores.servicio_id == Servicio.id)
+        .join(Comercio_Producto, Comercio_Producto.trabajador_id == Servicios_Trabajadores.trabajador_id)
+        .filter(Comercio_Producto.comercio_id == comercio.id, Comercio_Producto.activo.is_(True))
+        .distinct()
+        .order_by(Servicio.titulo)
+        .all()
+    )
     return {"rubros": [{"id": f[0], "titulo": f[1]} for f in filas]}
 
 
@@ -1916,10 +1944,16 @@ def propietario_catalogo(
         .filter(Comercio_Producto.comercio_id == comercio.id, Comercio_Producto.activo.is_(True))
         .all()
     }
+    # Solo los productos de ESTE comercio en ese rubro (los demás comercios no se ven)
     filas = (
-        db.query(Trabajador.id, Trabajador.nombre, Servicios_Trabajadores.penales, Servicios_Trabajadores.foto)
+        db.query(
+            Trabajador.id, Trabajador.nombre,
+            func.coalesce(Comercio_Producto.descripcion, Servicios_Trabajadores.penales),
+            func.coalesce(Comercio_Producto.foto, Servicios_Trabajadores.foto),
+        )
         .join(Servicios_Trabajadores, Servicios_Trabajadores.trabajador_id == Trabajador.id)
-        .filter(Servicios_Trabajadores.servicio_id == servicio_id)
+        .join(Comercio_Producto, Comercio_Producto.trabajador_id == Trabajador.id)
+        .filter(Servicios_Trabajadores.servicio_id == servicio_id, Comercio_Producto.comercio_id == comercio.id)
         .order_by(Trabajador.nombre)
         .all()
     )
@@ -1943,13 +1977,35 @@ def propietario_alta_producto(
     comercio: Comercio = Depends(comercio_actual),
     db: Session = Depends(get_db),
 ):
-    servicio = db.query(Servicio).filter(Servicio.id == datos.servicio_id).first()
-    if not servicio:
-        raise HTTPException(status_code=404, detail="Rubro no encontrado")
-
     precio = _validar_precio(datos.precio)
     descripcion = _validar_descripcion(datos.descripcion)
     trabajador_id = datos.trabajador_id
+
+    if datos.servicio_id is not None:
+        servicio = db.query(Servicio).filter(Servicio.id == datos.servicio_id).first()
+        if not servicio:
+            raise HTTPException(status_code=404, detail="Rubro no encontrado")
+    else:
+        # ---- Rubro nuevo ----
+        titulo = re.sub(r"\s+", " ", datos.rubro_nuevo or "").strip()
+        if not titulo or len(titulo) > 60:
+            raise HTTPException(status_code=422, detail="El nombre del rubro debe tener entre 1 y 60 caracteres")
+        # Si ya existe un rubro con ese nombre (sin importar mayúsculas ni tildes), se usa ese
+        servicio = next(
+            (s for s in db.query(Servicio).all() if _norm(s.titulo).strip() == _norm(titulo)),
+            None,
+        )
+        if servicio is None:
+            if trabajador_id is not None:
+                raise HTTPException(status_code=422, detail="En un rubro nuevo solo se pueden crear productos nuevos")
+            db.execute(text("LOCK TABLE servicios IN SHARE ROW EXCLUSIVE MODE"))
+            nuevo_sid = (db.query(func.max(Servicio.id)).scalar() or 0) + 1
+            servicio = Servicio(id=nuevo_sid, titulo=titulo)
+            db.add(servicio)
+            db.flush()
+            db.execute(text(
+                "SELECT setval(pg_get_serial_sequence('servicios', 'id'), (SELECT MAX(id) FROM servicios))"
+            ))
 
     if trabajador_id is None:
         # ---- Producto nuevo ----
@@ -1957,18 +2013,23 @@ def propietario_alta_producto(
         if not nombre or len(nombre) > 80:
             raise HTTPException(status_code=422, detail="El nombre debe tener entre 1 y 80 caracteres")
 
-        # Si en ese rubro ya hay un producto con el mismo nombre, se usa ese (no se duplica)
-        mismos = (
+        # Cada comercio es independiente: el producto siempre se crea propio.
+        # Solo se avisa si ESTE comercio ya tiene uno con el mismo nombre en ese rubro.
+        mios = (
             db.query(Trabajador.id, Trabajador.nombre)
             .join(Servicios_Trabajadores, Servicios_Trabajadores.trabajador_id == Trabajador.id)
-            .filter(Servicios_Trabajadores.servicio_id == servicio.id)
+            .join(Comercio_Producto, Comercio_Producto.trabajador_id == Trabajador.id)
+            .filter(
+                Servicios_Trabajadores.servicio_id == servicio.id,
+                Comercio_Producto.comercio_id == comercio.id,
+                Comercio_Producto.activo.is_(True),
+            )
             .all()
         )
-        igual = next((tid for tid, n in mismos if _norm(n).strip() == _norm(nombre)), None)
+        if any(_norm(n).strip() == _norm(nombre) for _, n in mios):
+            raise HTTPException(status_code=409, detail="Ya tenés un producto con ese nombre en este rubro")
 
-        if igual is not None:
-            trabajador_id = igual
-        else:
+        if True:
             # Se bloquea la tabla un instante para calcular el próximo id sin choques
             db.execute(text("LOCK TABLE trabajadores IN SHARE ROW EXCLUSIVE MODE"))
             nuevo_id = (db.query(func.max(Trabajador.id)).scalar() or 0) + 1
@@ -2002,6 +2063,13 @@ def propietario_alta_producto(
         )
         if not relacion:
             raise HTTPException(status_code=404, detail="Ese producto no pertenece al rubro elegido")
+        propio = (
+            db.query(Comercio_Producto.id)
+            .filter(Comercio_Producto.comercio_id == comercio.id, Comercio_Producto.trabajador_id == trabajador_id)
+            .first()
+        )
+        if not propio:
+            raise HTTPException(status_code=403, detail="Ese producto no es de tu comercio")
 
     cp = (
         db.query(Comercio_Producto)
