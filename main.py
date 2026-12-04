@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Depends, status
 from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, select, Select, DateTime
 from sqlalchemy import Boolean, UniqueConstraint  # FASE 1 (comercios)
+from sqlalchemy import Date  # PROMOCIONES
+from datetime import date  # PROMOCIONES
 import re, unicodedata  # FASE 1 (búsqueda de rubros)
 import hashlib, hmac, secrets  # FASE 1 (panel del comercio)
 from decimal import Decimal  # FASE 2 (pedidos)
@@ -242,6 +244,17 @@ class Pedido_Item(Base):
     precio_unitario = Column(Numeric(12, 2), nullable=False)
     cantidad = Column(Integer, nullable=False)
     subtotal = Column(Numeric(14, 2), nullable=False)
+class Promocion(Base):
+    """Promociones que cada comercio carga desde su panel y se muestran en la portada."""
+    __tablename__ = 'promociones'
+    id = Column(Integer, primary_key=True)
+    comercio_id = Column(Integer, ForeignKey('comercios.id'), nullable=False)
+    titulo = Column(String, nullable=False)
+    texto = Column(String)
+    foto = Column(String)
+    activa = Column(Boolean, nullable=False, default=True)
+    hasta = Column(Date)
+    creada = Column(DateTime(timezone=True), server_default=func.now())
 ############## FIN FASE 1 - COMERCIOS ##############
 
 class TrabajadorUpdate(SQLModel):
@@ -1408,12 +1421,16 @@ async def crear_tracking(tracking: TrackingCreate, db: Session = Depends(get_db)
 @app.get("/comercios/")
 def listar_comercios(db: Session = Depends(get_db)):
     filas = (
-        db.query(Comercio.id, Comercio.nombre)
+        db.query(Comercio.id, Comercio.nombre, Comercio.whatsapp)
         .filter(Comercio.activo.is_(True))
         .order_by(Comercio.nombre)
         .all()
     )
-    return {"comercios": [{"id": f[0], "nombre": f[1]} for f in filas]}
+    # tiene_whatsapp: la web avisa antes de intentar un pedido a un comercio sin número
+    return {"comercios": [
+        {"id": f[0], "nombre": f[1], "tiene_whatsapp": _whatsapp_internacional(f[2]) is not None}
+        for f in filas
+    ]}
 
 
 # Rubros que vende un comercio, buscados por: palabras del rubro, y (desde 2 letras)
@@ -1812,6 +1829,7 @@ def _foto_en_uso(db: Session, url: str) -> bool:
         db.query(Comercio_Producto.id).filter(Comercio_Producto.foto == url).first()
         or db.query(Servicios_Trabajadores.id).filter(Servicios_Trabajadores.foto == url).first()
         or db.query(Trabajador.id).filter(Trabajador.foto == url).first()
+        or db.query(Promocion.id).filter(Promocion.foto == url).first()
     )
 
 
@@ -2287,6 +2305,171 @@ def crear_opinion_del_comercio(
     return {"mensaje": "Opinión registrada con éxito", "id": nueva.id}
 
 ############## FIN FASE 2 - PEDIDOS Y OPINIONES DEL COMERCIO ##############
+
+############## PROMOCIONES (las carga cada comercio desde su panel) ##############
+_MAX_PROMOS = 6
+
+
+def _promo_a_dict(p: "Promocion", comercio_nombre: Optional[str] = None, comercio_whatsapp=None) -> dict:
+    d = {
+        "id": p.id,
+        "titulo": p.titulo,
+        "texto": p.texto or "",
+        "foto": p.foto or "",
+        "activa": bool(p.activa),
+        "hasta": p.hasta.isoformat() if p.hasta else "",
+    }
+    if comercio_nombre is not None:
+        d["comercio_id"] = p.comercio_id
+        d["comercio"] = comercio_nombre
+        d["tiene_whatsapp"] = _whatsapp_internacional(comercio_whatsapp) is not None
+    return d
+
+
+# Tienda: promociones vigentes de UN comercio (cada comercio es independiente)
+@app.get("/promociones/")
+def promociones_vigentes(comercio_id: int, db: Session = Depends(get_db)):
+    hoy = date.today()
+    consulta = (
+        db.query(Promocion, Comercio.nombre, Comercio.whatsapp)
+        .join(Comercio, Comercio.id == Promocion.comercio_id)
+        .filter(
+            Comercio.activo.is_(True),
+            Promocion.activa.is_(True),
+            (Promocion.hasta.is_(None)) | (Promocion.hasta >= hoy),
+        )
+    )
+    consulta = consulta.filter(Promocion.comercio_id == comercio_id)
+    filas = consulta.order_by(Promocion.creada.desc()).limit(30).all()
+    return {"promociones": [_promo_a_dict(p, nombre, wa) for p, nombre, wa in filas]}
+
+
+class PromocionIn(BaseModel):
+    titulo: Optional[str] = None
+    texto: Optional[str] = None
+    activa: Optional[bool] = None
+    hasta: Optional[str] = None   # "AAAA-MM-DD" o "" para sin vencimiento
+
+
+def _aplicar_promo(p: "Promocion", datos: PromocionIn):
+    if datos.titulo is not None:
+        titulo = re.sub(r"\s+", " ", datos.titulo).strip()
+        if not titulo or len(titulo) > 60:
+            raise HTTPException(status_code=422, detail="El título debe tener entre 1 y 60 caracteres")
+        p.titulo = titulo
+    if datos.texto is not None:
+        texto = re.sub(r"\s+", " ", datos.texto).strip()
+        if len(texto) > 200:
+            raise HTTPException(status_code=422, detail="El texto puede tener hasta 200 caracteres")
+        p.texto = texto
+    if datos.activa is not None:
+        p.activa = datos.activa
+    if datos.hasta is not None:
+        if datos.hasta.strip() == "":
+            p.hasta = None
+        else:
+            try:
+                p.hasta = date.fromisoformat(datos.hasta.strip())
+            except ValueError:
+                raise HTTPException(status_code=422, detail="La fecha de vencimiento no es válida")
+
+
+def _promo_del_comercio(db: Session, comercio: Comercio, promo_id: int) -> "Promocion":
+    p = db.query(Promocion).filter(Promocion.id == promo_id, Promocion.comercio_id == comercio.id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="Promoción no encontrada en tu comercio")
+    return p
+
+
+@app.get("/propietario/promociones")
+def propietario_promociones(comercio: Comercio = Depends(comercio_actual), db: Session = Depends(get_db)):
+    filas = (
+        db.query(Promocion)
+        .filter(Promocion.comercio_id == comercio.id)
+        .order_by(Promocion.creada.desc())
+        .all()
+    )
+    return {"promociones": [_promo_a_dict(p) for p in filas]}
+
+
+@app.post("/propietario/promociones", status_code=status.HTTP_201_CREATED)
+def propietario_crear_promocion(
+    datos: PromocionIn, comercio: Comercio = Depends(comercio_actual), db: Session = Depends(get_db)
+):
+    cantidad = db.query(func.count(Promocion.id)).filter(Promocion.comercio_id == comercio.id).scalar() or 0
+    if cantidad >= _MAX_PROMOS:
+        raise HTTPException(status_code=409, detail=f"Podés tener hasta {_MAX_PROMOS} promociones. Quitá alguna para agregar otra.")
+    if not (datos.titulo or "").strip():
+        raise HTTPException(status_code=422, detail="El título es obligatorio")
+    p = Promocion(comercio_id=comercio.id, activa=True)
+    _aplicar_promo(p, datos)
+    db.add(p)
+    db.commit()
+    db.refresh(p)
+    return _promo_a_dict(p)
+
+
+@app.put("/propietario/promociones/{promo_id}")
+def propietario_editar_promocion(
+    promo_id: int, datos: PromocionIn,
+    comercio: Comercio = Depends(comercio_actual), db: Session = Depends(get_db)
+):
+    p = _promo_del_comercio(db, comercio, promo_id)
+    _aplicar_promo(p, datos)
+    db.commit()
+    db.refresh(p)
+    return _promo_a_dict(p)
+
+
+@app.post("/propietario/promociones/{promo_id}/foto")
+def propietario_foto_promocion(
+    promo_id: int, file: UploadFile = File(...),
+    comercio: Comercio = Depends(comercio_actual), db: Session = Depends(get_db)
+):
+    p = _promo_del_comercio(db, comercio, promo_id)
+    if file.content_type not in ("image/jpeg", "image/png", "image/webp"):
+        raise HTTPException(status_code=415, detail="La foto debe ser JPG, PNG o WEBP")
+    contenido = file.file.read(_MAX_FOTO_BYTES + 1)
+    if len(contenido) > _MAX_FOTO_BYTES:
+        raise HTTPException(status_code=413, detail="La foto es demasiado grande (máximo 6 MB)")
+
+    _configurar_cloudinary()
+    try:
+        resultado = cloudinary.uploader.upload(
+            contenido,
+            folder=f"comercios/{comercio.id}/promos",
+            resource_type="image",
+            transformation=[{"width": 1400, "height": 1400, "crop": "limit", "quality": "auto"}],
+        )
+    except Exception as e:
+        print("Error subiendo foto de promoción a Cloudinary:", e)
+        raise HTTPException(status_code=502, detail="No se pudo subir la foto. Probá de nuevo.")
+    url = resultado.get("secure_url")
+    if not url:
+        raise HTTPException(status_code=502, detail="No se pudo subir la foto. Probá de nuevo.")
+
+    anterior = p.foto
+    p.foto = url
+    db.commit()
+    if anterior and anterior != url and not _foto_en_uso(db, anterior):
+        _borrar_foto_cloudinary(anterior)
+    return {"foto": url}
+
+
+@app.delete("/propietario/promociones/{promo_id}")
+def propietario_borrar_promocion(
+    promo_id: int, comercio: Comercio = Depends(comercio_actual), db: Session = Depends(get_db)
+):
+    p = _promo_del_comercio(db, comercio, promo_id)
+    foto = p.foto
+    db.delete(p)
+    db.commit()
+    foto_borrada = False
+    if foto and not _foto_en_uso(db, foto):
+        foto_borrada = _borrar_foto_cloudinary(foto)
+    return {"ok": True, "foto_borrada": foto_borrada}
+
+############## FIN PROMOCIONES ##############
 
 ############## FIN FASE 1 - ENDPOINTS NUEVOS ##############
 ###########F I N BackEnd #########################################from pydantic import BaseModel
