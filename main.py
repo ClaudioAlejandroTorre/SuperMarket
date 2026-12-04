@@ -2110,6 +2110,103 @@ def propietario_alta_producto(
     db.commit()
     return {"ok": True, "id": trabajador_id}
 
+# ---------- Mi comercio: WhatsApp, dirección y clave del panel ----------
+class PropietarioComercioUpdate(BaseModel):
+    whatsapp: Optional[str] = None
+    direccion: Optional[str] = None
+    localidad: Optional[str] = None
+
+
+class PropietarioCambioClave(BaseModel):
+    actual: str
+    nueva: str
+
+
+def _comercio_a_dict(c: Comercio) -> dict:
+    return {
+        "id": c.id,
+        "nombre": c.nombre,
+        "whatsapp": c.whatsapp or "",
+        "tiene_whatsapp": _whatsapp_internacional(c.whatsapp) is not None,
+        "direccion": c.direccion or "",
+        "localidad": c.localidad or "",
+    }
+
+
+@app.get("/propietario/comercio")
+def propietario_ver_comercio(comercio: Comercio = Depends(comercio_actual)):
+    return _comercio_a_dict(comercio)
+
+
+@app.put("/propietario/comercio")
+def propietario_editar_comercio(
+    datos: PropietarioComercioUpdate,
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    c = db.query(Comercio).filter(Comercio.id == comercio.id).first()
+
+    if datos.whatsapp is not None:
+        if datos.whatsapp.strip() == "":
+            c.whatsapp = None   # sin número: el comercio deja de recibir pedidos
+        else:
+            numero = _whatsapp_internacional(datos.whatsapp)
+            if not numero:
+                raise HTTPException(
+                    status_code=422,
+                    detail="El WhatsApp no es válido. Escribilo con código de área, por ejemplo 221 592-9729",
+                )
+            c.whatsapp = numero
+
+    if datos.direccion is not None:
+        direccion = re.sub(r"\s+", " ", datos.direccion).strip()
+        if len(direccion) > 120:
+            raise HTTPException(status_code=422, detail="La dirección puede tener hasta 120 caracteres")
+        c.direccion = direccion or None
+
+    if datos.localidad is not None:
+        localidad = re.sub(r"\s+", " ", datos.localidad).strip()
+        if len(localidad) > 80:
+            raise HTTPException(status_code=422, detail="La localidad puede tener hasta 80 caracteres")
+        c.localidad = localidad or None
+
+    db.commit()
+    db.refresh(c)
+    return _comercio_a_dict(c)
+
+
+@app.post("/propietario/clave")
+def propietario_cambiar_clave(
+    datos: PropietarioCambioClave,
+    authorization: Optional[str] = Header(default=None),
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    c = db.query(Comercio).filter(Comercio.id == comercio.id).first()
+    if not c.clave_hash or not c.clave_sal or not hmac.compare_digest(_hash_clave(datos.actual, c.clave_sal), c.clave_hash):
+        raise HTTPException(status_code=403, detail="La clave actual no es correcta")
+
+    nueva = _normalizar_clave(datos.nueva)
+    if len(nueva) < 6:
+        raise HTTPException(status_code=422, detail="La clave nueva debe tener al menos 6 caracteres (sin contar espacios ni guiones)")
+    if len(nueva) > 64:
+        raise HTTPException(status_code=422, detail="La clave nueva puede tener hasta 64 caracteres")
+
+    sal = secrets.token_hex(16)
+    c.clave_sal = sal
+    c.clave_hash = _hash_clave(nueva, sal)
+    c.intentos_fallidos = 0
+    c.bloqueado_hasta = None
+
+    # Se cierran las otras sesiones abiertas de este comercio (la actual sigue)
+    token_actual = authorization[7:].strip() if authorization else ""
+    db.query(Comercio_Sesion).filter(
+        Comercio_Sesion.comercio_id == c.id,
+        Comercio_Sesion.token_hash != _hash_token(token_actual),
+    ).delete(synchronize_session=False)
+    db.commit()
+    return {"ok": True}
+
 ############## FIN FASE 1 - PANEL DEL COMERCIO ##############
 
 ############## FASE 2 - PEDIDOS Y OPINIONES DEL COMERCIO ##############
