@@ -2218,6 +2218,162 @@ def propietario_cambiar_clave(
 
 ############## FIN FASE 1 - PANEL DEL COMERCIO ##############
 
+############## ADMINISTRADOR: alta y gestión de comercios ##############
+# La clave del administrador NO está en el código: se carga en Render como variable
+# de entorno ADMIN_CLAVE. El token de sesión es firmado (no se guarda en la base).
+_ADMIN_HORAS = 8
+_admin_intentos = {"fallidos": 0, "bloqueado_hasta": None}
+
+
+def _admin_clave() -> str:
+    clave = os.getenv("ADMIN_CLAVE", "")
+    if len(_normalizar_clave(clave)) < 8:
+        raise HTTPException(status_code=503, detail="El acceso de administrador no está configurado en el servidor")
+    return clave
+
+
+def _admin_firma(texto: str) -> str:
+    return hmac.new(_admin_clave().encode("utf-8"), texto.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def admin_actual(authorization: Optional[str] = Header(default=None)) -> bool:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Sesión no válida")
+    token = authorization[7:].strip()
+    try:
+        vence_txt, firma = token.split(".", 1)
+        vence = int(vence_txt)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Sesión no válida")
+    if not hmac.compare_digest(_admin_firma("admin:" + vence_txt), firma):
+        raise HTTPException(status_code=401, detail="Sesión no válida")
+    if vence < int(datetime.now(timezone.utc).timestamp()):
+        raise HTTPException(status_code=401, detail="Sesión vencida")
+    return True
+
+
+class AdminLogin(BaseModel):
+    clave: str
+
+
+class AdminComercioIn(BaseModel):
+    nombre: str
+    clave: str
+    whatsapp: Optional[str] = None
+    direccion: Optional[str] = None
+    localidad: Optional[str] = None
+
+
+class AdminComercioUpdate(BaseModel):
+    activo: Optional[bool] = None
+    clave: Optional[str] = None   # nueva clave del panel (por si el comerciante la olvidó)
+
+
+def _validar_clave_nueva(clave: str) -> str:
+    nueva = _normalizar_clave(clave)
+    if len(nueva) < 6 or len(nueva) > 64:
+        raise HTTPException(status_code=422, detail="La clave debe tener entre 6 y 64 caracteres (sin contar espacios ni guiones)")
+    return nueva
+
+
+def _admin_comercio_dict(c: Comercio, productos: int) -> dict:
+    return {
+        "id": c.id,
+        "nombre": c.nombre,
+        "activo": bool(c.activo),
+        "whatsapp": c.whatsapp or "",
+        "tiene_whatsapp": _whatsapp_internacional(c.whatsapp) is not None,
+        "direccion": c.direccion or "",
+        "localidad": c.localidad or "",
+        "productos": productos,
+    }
+
+
+@app.post("/admin/login")
+def admin_login(datos: AdminLogin):
+    ahora = datetime.now(timezone.utc)
+    bloqueo = _admin_intentos["bloqueado_hasta"]
+    if bloqueo and bloqueo > ahora:
+        raise HTTPException(status_code=429, detail="Demasiados intentos. Probá de nuevo en unos minutos.")
+    correcta = _normalizar_clave(_admin_clave())
+    if not hmac.compare_digest(_normalizar_clave(datos.clave), correcta):
+        _admin_intentos["fallidos"] += 1
+        if _admin_intentos["fallidos"] >= 5:
+            _admin_intentos["bloqueado_hasta"] = ahora + timedelta(minutes=15)
+            _admin_intentos["fallidos"] = 0
+        raise HTTPException(status_code=401, detail="Clave de administrador incorrecta")
+    _admin_intentos["fallidos"] = 0
+    _admin_intentos["bloqueado_hasta"] = None
+    vence = str(int((ahora + timedelta(hours=_ADMIN_HORAS)).timestamp()))
+    return {"token": vence + "." + _admin_firma("admin:" + vence)}
+
+
+@app.get("/admin/comercios")
+def admin_listar_comercios(_: bool = Depends(admin_actual), db: Session = Depends(get_db)):
+    conteo = dict(
+        db.query(Comercio_Producto.comercio_id, func.count(Comercio_Producto.id))
+        .group_by(Comercio_Producto.comercio_id)
+        .all()
+    )
+    filas = db.query(Comercio).order_by(Comercio.nombre).all()
+    return {"comercios": [_admin_comercio_dict(c, conteo.get(c.id, 0)) for c in filas]}
+
+
+@app.post("/admin/comercios", status_code=status.HTTP_201_CREATED)
+def admin_crear_comercio(datos: AdminComercioIn, _: bool = Depends(admin_actual), db: Session = Depends(get_db)):
+    nombre = re.sub(r"\s+", " ", datos.nombre or "").strip()
+    if not nombre or len(nombre) > 60:
+        raise HTTPException(status_code=422, detail="El nombre debe tener entre 1 y 60 caracteres")
+    if any(_norm(n).strip() == _norm(nombre) for (n,) in db.query(Comercio.nombre).all()):
+        raise HTTPException(status_code=409, detail="Ya existe un comercio con ese nombre")
+
+    clave = _validar_clave_nueva(datos.clave)
+
+    whatsapp = None
+    if datos.whatsapp and datos.whatsapp.strip():
+        whatsapp = _whatsapp_internacional(datos.whatsapp)
+        if not whatsapp:
+            raise HTTPException(status_code=422, detail="El WhatsApp no es válido. Escribilo con código de área, por ejemplo 221 592-9729")
+
+    direccion = re.sub(r"\s+", " ", datos.direccion or "").strip()[:120] or None
+    localidad = re.sub(r"\s+", " ", datos.localidad or "").strip()[:80] or None
+
+    sal = secrets.token_hex(16)
+    c = Comercio(
+        nombre=nombre, whatsapp=whatsapp, direccion=direccion, localidad=localidad,
+        activo=True, clave_sal=sal, clave_hash=_hash_clave(clave, sal), intentos_fallidos=0,
+    )
+    db.add(c)
+    db.commit()
+    db.refresh(c)
+    return _admin_comercio_dict(c, 0)
+
+
+@app.put("/admin/comercios/{comercio_id}")
+def admin_editar_comercio(
+    comercio_id: int, datos: AdminComercioUpdate,
+    _: bool = Depends(admin_actual), db: Session = Depends(get_db),
+):
+    c = db.query(Comercio).filter(Comercio.id == comercio_id).first()
+    if not c:
+        raise HTTPException(status_code=404, detail="Comercio no encontrado")
+    if datos.activo is not None:
+        c.activo = datos.activo
+    if datos.clave is not None:
+        clave = _validar_clave_nueva(datos.clave)
+        c.clave_sal = secrets.token_hex(16)
+        c.clave_hash = _hash_clave(clave, c.clave_sal)
+        c.intentos_fallidos = 0
+        c.bloqueado_hasta = None
+        # Con la clave nueva se cierran todas las sesiones abiertas de ese comercio
+        db.query(Comercio_Sesion).filter(Comercio_Sesion.comercio_id == c.id).delete(synchronize_session=False)
+    db.commit()
+    db.refresh(c)
+    productos = db.query(func.count(Comercio_Producto.id)).filter(Comercio_Producto.comercio_id == c.id).scalar() or 0
+    return _admin_comercio_dict(c, productos)
+
+############## FIN ADMINISTRADOR ##############
+
 ############## FASE 2 - PEDIDOS Y OPINIONES DEL COMERCIO ##############
 def _whatsapp_internacional(numero) -> Optional[str]:
     """Formato que pide wa.me para Argentina: 549 + código de área + número (13 dígitos)."""
