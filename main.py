@@ -1543,6 +1543,89 @@ def servicios_de_comercio(
     }
 
 
+# Búsqueda directa de PRODUCTOS de un comercio (la tienda muestra las tarjetas sin pasar por el rubro).
+# Orden de prioridad (se devuelve el primer grupo que tenga resultados):
+#   1) coinciden por el NOMBRE del producto
+#   2) coinciden por la DESCRIPCIÓN
+#   3) coinciden por el RUBRO (ej. "beb" -> todos los de Bebidas)
+# "rubros" trae los rubros relacionados, para ofrecer "ver todo el rubro".
+@app.get("/comercios/{comercio_id}/buscar")
+def buscar_productos_de_comercio(
+    comercio_id: int,
+    q: Optional[str] = Query(default=None, min_length=1),
+    db: Session = Depends(get_db),
+):
+    buscado = re.sub(r"[^a-z0-9 ]+", " ", _norm(q)) if q else ""
+    buscado = re.sub(r"\s+", " ", buscado).strip()
+    if not buscado:
+        return {"productos": [], "rubros": []}
+    tokens = _tokens(buscado)
+    if len(tokens) == 1:
+        buscado = tokens[0]
+    varias = len(tokens) > 1
+
+    filas = (
+        db.query(
+            Servicio.titulo,                                                               # 0
+            Trabajador.id,                                                                 # 1
+            Trabajador.nombre,                                                             # 2
+            func.coalesce(Comercio_Producto.descripcion, Servicios_Trabajadores.penales),  # 3
+            func.coalesce(Comercio_Producto.foto, Servicios_Trabajadores.foto),            # 4
+            Comercio.whatsapp,                                                             # 5
+            func.coalesce(Comercio.latitud, Trabajador.latitud),                           # 6
+            func.coalesce(Comercio.longitud, Trabajador.longitud),                         # 7
+            Trabajador.token,                                                              # 8
+            Comercio_Producto.precio,                                                      # 9
+        )
+        .join(Servicios_Trabajadores, Servicio.id == Servicios_Trabajadores.servicio_id)
+        .join(Trabajador, Trabajador.id == Servicios_Trabajadores.trabajador_id)
+        .join(Comercio_Producto, Comercio_Producto.trabajador_id == Trabajador.id)
+        .join(Comercio, Comercio.id == Comercio_Producto.comercio_id)
+        .filter(
+            Comercio.id == comercio_id,
+            Comercio.activo.is_(True),
+            Comercio_Producto.activo.is_(True),
+        )
+        .all()
+    )
+
+    def por_rubro(titulo):
+        if varias:
+            return _todas([titulo], tokens)
+        return _norm(titulo).startswith(buscado) or _coincide(titulo, buscado)
+
+    por_nombre, por_descripcion, del_rubro = [], [], []
+    for f in filas:
+        titulo, nombre, descripcion = f[0], f[2], f[3]
+        if (_todas([nombre], tokens) if varias else _coincide(nombre, buscado)):
+            por_nombre.append(f)
+        elif (_todas([nombre, descripcion], tokens) if varias else _coincide(descripcion, buscado)):
+            por_descripcion.append(f)
+        elif por_rubro(titulo) or (varias and _todas([titulo, nombre, descripcion], tokens)):
+            del_rubro.append(f)
+
+    elegidos = por_nombre or por_descripcion or del_rubro
+    elegidos = sorted(elegidos, key=lambda f: (_norm(f[0]), _norm(f[2])))[:60]
+
+    # Rubros para "ver todo": primero los que coinciden por su nombre, después los de los resultados
+    rubros = []
+    for t in sorted({f[0] for f in filas if por_rubro(f[0])}, key=_norm) + [f[0] for f in elegidos]:
+        if t not in rubros:
+            rubros.append(t)
+
+    return {
+        "productos": [
+            {
+                "servicio": f[0], "id": f[1], "nombre": f[2], "penales": f[3], "foto": f[4],
+                "wsapp": f[5], "Latitud": f[6], "Longitud": f[7], "token": f[8],
+                "precio": str(f[9]) if f[9] is not None else "0",
+            }
+            for f in elegidos
+        ],
+        "rubros": rubros[:8],
+    }
+
+
 # Igual que /Listo_trabajadoresPorServicio/ pero con el precio y el WhatsApp del comercio
 @app.get("/comercios/{comercio_id}/productos/{titulo_servicio}")
 def listar_productos_de_comercio(
