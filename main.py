@@ -1545,8 +1545,9 @@ def servicios_de_comercio(
 
 # Búsqueda directa de PRODUCTOS de un comercio (la tienda muestra las tarjetas sin pasar por el rubro).
 # Orden de prioridad (se devuelve el primer grupo que tenga resultados):
-#   1) coinciden por el NOMBRE del producto
-#   2) coinciden por la DESCRIPCIÓN
+#   1) coinciden por el NOMBRE del producto, y también los que tienen en la DESCRIPCIÓN
+#      la PALABRA EXACTA buscada (ej. "sal" -> "Sal fina…" y "Manteca con sal")
+#   2) coinciden por el comienzo de una palabra de la DESCRIPCIÓN
 #   3) coinciden por el RUBRO (ej. "beb" -> todos los de Bebidas)
 # "rubros" trae los rubros relacionados, para ofrecer "ver todo el rubro".
 @app.get("/comercios/{comercio_id}/buscar")
@@ -1594,18 +1595,33 @@ def buscar_productos_de_comercio(
             return _todas([titulo], tokens)
         return _norm(titulo).startswith(buscado) or _coincide(titulo, buscado)
 
-    por_nombre, por_descripcion, del_rubro = [], [], []
+    def palabra_exacta(texto):
+        palabras = set(re.split(r"[^a-z0-9]+", _norm(texto)))
+        return all(tok in palabras for tok in tokens)
+
+    por_nombre, por_exacta, por_descripcion, del_rubro = [], [], [], []
     for f in filas:
         titulo, nombre, descripcion = f[0], f[2], f[3]
         if (_todas([nombre], tokens) if varias else _coincide(nombre, buscado)):
             por_nombre.append(f)
+        elif palabra_exacta(f"{nombre} {descripcion}"):
+            por_exacta.append(f)
         elif (_todas([nombre, descripcion], tokens) if varias else _coincide(descripcion, buscado)):
             por_descripcion.append(f)
         elif por_rubro(titulo) or (varias and _todas([titulo, nombre, descripcion], tokens)):
             del_rubro.append(f)
 
-    elegidos = por_nombre or por_descripcion or del_rubro
-    elegidos = sorted(elegidos, key=lambda f: (_norm(f[0]), _norm(f[2])))[:60]
+    def ordenar(grupo):
+        return sorted(grupo, key=lambda f: (_norm(f[0]), _norm(f[2])))
+
+    # Primer grupo: primero los que tienen la PALABRA EXACTA (en nombre o descripción),
+    # después los que solo empiezan igual en el nombre (ej. "sal": Celusal antes que La Salteña)
+    primer_grupo = sorted(
+        por_nombre + por_exacta,
+        key=lambda f: (0 if palabra_exacta(f"{f[2]} {f[3]}") else 1, _norm(f[0]), _norm(f[2])),
+    )
+    elegidos = primer_grupo or ordenar(por_descripcion) or ordenar(del_rubro)
+    elegidos = elegidos[:60]
 
     # Rubros para "ver todo": primero los que coinciden por su nombre, después los de los resultados
     rubros = []
