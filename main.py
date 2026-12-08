@@ -800,6 +800,26 @@ def buscar_productos_de_comercio(
     }
 
 
+# Rubros de un comercio (para el link "Ver Rubros" de la tienda), con la cantidad de productos
+@app.get("/comercios/{comercio_id}/rubros")
+def rubros_de_comercio(comercio_id: int, db: Session = Depends(get_db)):
+    filas = (
+        db.query(Servicio.titulo, func.count(func.distinct(Comercio_Producto.trabajador_id)))
+        .join(Servicios_Trabajadores, Servicios_Trabajadores.servicio_id == Servicio.id)
+        .join(Comercio_Producto, Comercio_Producto.trabajador_id == Servicios_Trabajadores.trabajador_id)
+        .join(Comercio, Comercio.id == Comercio_Producto.comercio_id)
+        .filter(
+            Comercio.id == comercio_id,
+            Comercio.activo.is_(True),
+            Comercio_Producto.activo.is_(True),
+        )
+        .group_by(Servicio.titulo)
+        .all()
+    )
+    rubros = sorted(filas, key=lambda f: _norm(f[0]))
+    return {"rubros": [{"titulo": f[0], "cantidad": f[1]} for f in rubros]}
+
+
 # Igual que /Listo_trabajadoresPorServicio/ pero con el precio y el WhatsApp del comercio
 @app.get("/comercios/{comercio_id}/productos/{titulo_servicio}")
 def listar_productos_de_comercio(
