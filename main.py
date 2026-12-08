@@ -1,5 +1,5 @@
 """ 
-Versión 12/11/2026 con modificación de precio
+Versión 8/12/2026 depurado por Claude
 /*Versión 4/11/2026 trabaja local con expo y permite que relación NaN entre Trabajadores y Servicios
 versión con expo qr y base de datos local
 Terminado borra fotos cuando se elimina aviso individual y las opiniones se juntan del mismo trabajador*/
@@ -54,10 +54,9 @@ origins = [
 #  REEMPLAZO CORRECTO CON LA BASE DECLARADA:
 import os
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://postgres:VAMOSlobo2013@localhost:5432/laburantes_db"
-)
+# La conexión a la base se toma SIEMPRE de la variable de entorno DATABASE_URL
+# (en Render / Koyeb). No se escriben contraseñas en el código.
+DATABASE_URL = os.environ["DATABASE_URL"]
 engine = create_engine(DATABASE_URL)
 Base = declarative_base()
 
@@ -400,41 +399,8 @@ def get_db():
 db_dependency = Annotated[Session, Depends(get_db)]
 
 
-@app.post("/cargar_oficios/")
-def cargar_oficios(db: Session = Depends(get_db)):
-    oficios = [
-        'Albañil','Informático','Programador Web','Programador Front End','Programador Back End','Vendedor' ,'Vendedor Ambulante' ,'Ayudante de Cocina' ,'Chapista' ,'Membranas', 'Zinguero','Empleada Doméstica' ,'Enfermera / Enfermero', 'Perforaciones','Taxista','Electricista','Electricista del Automotor' ,'Plomero', 'Gasista matriculado', 'Carpintero', 'Pintor',
-        'Cerrajero', 'Techista', 'Colocador de cerámicos', 'Colocador de durlock', 'Soldador',
-        'Mecánico automotor','Delyvery','Remisse', 'Mecánico de motos', 'Reparador de electrodomésticos', 'Herrero',
-        'Jardinero', 'Podador', 'Cuidadores de adultos mayores', 'Niñera', 'Maestra particular',
-        'Cocinero a domicilio', 'Delivery con moto', 'Mudanzas y fletes', 'Peluquero/a',
-        'Manicuría y pedicuría', 'Estética y depilación', 'Masajista', 'Personal trainer',
-        'Entrenador deportivo', 'Profesor de música', 'Profesor de inglés','Profesor de Matemáticas' ,' Profesor de Gimnasia','Profesor de Danzas' ,'Profesor de Música' ,'Clases de apoyo escolar',
-        'Diseñador gráfico', 'Diseñador web', 'Fotógrafo', 'Videógrafo', 'Community manager',
-        'Desarrollador de software', 'Técnico en computación', 'Armado y reparación de PC',
-        'Instalador de cámaras de seguridad', 'Instalador de redes', 'Servicio de limpieza',
-        'Limpieza de vidrios', 'Limpieza final de obra', 'Cuidado de mascotas', 'Paseador de perros',
-        'Adiestrador canino', 'Yesero', 'Parquero', 'Servicio de catering', 'DJ para eventos',
-        'Animador de fiestas infantiles', 'Mozo para eventos', 'Bartender', 'Diseño de interiores',
-        'Montador de muebles', 'Costurera', 'Modista', 'Sastre', 'Tapicero', 'Tornero',
-        'Gomería móvil', 'Lavado de autos a domicilio', 'Reparación de bicicletas',
-        'Maquinista rural', 'Peón rural', 'Cuidador de campo', 'Apicultor', 'Viverista',
-        'Cortador de leña', 'Operario de maquinaria pesada', 'Zanellero', 'Herrador',
-        'Pintura artística', 'Diseño de tatuajes', 'Tatuador', 'Estilista canino'
-    ]
-
-    for titulo in oficios:
-        db.add(Servicio(titulo=titulo))
-    db.commit()
-    return {"mensaje": f"Se insertaron {len(oficios)} oficios"}
 
 
-@app.post("/registro Usuarios/", status_code=status.HTTP_201_CREATED)
-async def crear_registro_Usuario(registro:UsuarioBase, db:db_dependency):
-    db_registro = Usuario(**registro.dict())
-    db.add(db_registro)
-    db.commit()
-    return "El Alta del Usuario se realizó exitosamente"
 
 from fastapi import Body
 import base64
@@ -464,104 +430,17 @@ class FotoUpdateSchema(BaseModel):
     vieja_foto_url: Optional[str] = None
 
 # Solución al Punto 3) Reemplazar en la tabla trabajadores la nueva ruta
-@app.put("/trabajadores/{trabajador_id}/foto")
-async def actualizar_foto_trabajador(trabajador_id: int, datos: FotoUpdateSchema, db: Session = Depends(get_db)):
-    # Buscamos el trabajador en PostgreSQL
-    db_trabajador = db.query(Trabajador).filter(Trabajador.id == trabajador_id).first()
-    if not db_trabajador:
-        raise HTTPException(status_code=404, detail="Trabajador no encontrado")
-    
-    # Guardamos la nueva URL de Cloudinary en la columna 'foto' de la BD
-    db_trabajador.foto = datos.nueva_foto_url
-    db.commit() # 💾 Guarda físicamente en PostgreSQL
-    db.refresh(db_trabajador)
-    
-    return {"status": "success", "foto": db_trabajador.foto}
 
 # 🛠️ TRAMO CORREGIDO PARA BORRAR EN CLOUDINARY SIN ERRORES DE CREDENCIALES
 
-@app.delete("/trabajadores/foto")
-async def eliminar_foto_vieja(datos: dict):
-    foto_url = datos.get("foto_url")
-    if foto_url and "cloudinary.com" in foto_url:
-        try:
-            cloudinary.config(
-                cloud_name='dnlios4ua',
-                api_key='747777351831491',
-                api_secret='mvqCvHtSJYQHgKhtEwAfsHw93FI',
-                secure=True
-            )
-
-            # 1. Extraer correctamente el public_id soportando carpetas
-            # Separamos la URL por '/' y nos quedamos con todo lo que va después de /upload/
-            partes_url = foto_url.split("/upload/")
-            if len(partes_url) < 2:
-                raise ValueError("URL de Cloudinary con formato inesperado")
-                
-            ruta_con_version = partes_url[1] # Ej: 'v1714567/carpeta/subcarpeta/foto.jpg'
-            
-            # Removemos el componente de la versión (si existe, empieza con 'v' seguido de números)
-            partes_ruta = ruta_con_version.split("/")
-            if partes_ruta[0].startswith("v") and partes_ruta[0][1:].isdigit():
-                partes_ruta.pop(0) # Quitamos 'v1714567'
-                
-            # Volvemos a armar la ruta y le removemos la extensión (.jpg, .png, etc.)
-            public_id_completo = "/".join(partes_ruta).split(".")[0]
-
-            # 2. Borramos físicamente usando el public_id real e invalidamos la caché
-            resultado = cloudinary.uploader.destroy(
-                public_id_completo, 
-                invalidate=True # Clave para que desaparezca de inmediato en el Frontend
-            )
-            
-            print(f"🗑️ Intento de borrado para: {public_id_completo} -> Resultado: {resultado}")
-            
-            # Verificación real: Si devuelve 'not_found', el ID extraído seguía estando mal
-            if resultado.get("result") == "not_found":
-                print(f"⚠️ Cloudinary no encontró el archivo con el ID: {public_id_completo}")
-
-            return {"status": "success", "resultado": resultado}
-            
-        except Exception as e:
-            print(f"⚠️ Error al borrar en Cloudinary: {str(e)}")
-            raise HTTPException(status_code=500, detail=f"No se pudo borrar en Cloudinary: {str(e)}")
-            
-    return {"status": "success", "message": "No había foto vieja válida para borrar"}
 
 
 #
 
 
-@app.post("/subir")
-async def subir_imagen(file: UploadFile = File(...)):
-    carpeta = "static/fotos"
-    os.makedirs(carpeta, exist_ok=True)
-
-    #ruta_archivo = os.path.join(carpeta, file.filename)
-    ruta_archivo = os.path.join("static", "fotos", file.filename)
-    with open(ruta_archivo, "wb") as f:
-        contenido = await file.read()
-        f.write(contenido)
-
-    return {
-        "mensaje": "Imagen subida",
-        # 👇 Esta es la URL limpia y directa de la foto de la montaña rusa (sin botones)
-        "url": "https://unsplash.com"
-    }
 
 
 ### ahora opiniones
-@app.post("/opiniones/{param}")
-def crear_opinion(param: int, opinion: OpinionCreate, db: Session = Depends(get_db)):
-    nueva_opinion = Opinion(
-        trabajador_id=param,
-        comentario=opinion.comentario,
-        calificacion=opinion.calificacion,
-    )
-    db.add(nueva_opinion)
-    db.commit()
-    db.refresh(nueva_opinion)
-    return {"mensaje": "Opinión registrada con éxito", "id": nueva_opinion.id}
 
 ### ahora la tabla asociativa con Usuarios
 #@app.post("/Relacionar Usuarios con Trabajador - Servicio /", status_code=status.HTTP_201_CREATED)
@@ -573,12 +452,6 @@ def crear_opinion(param: int, opinion: OpinionCreate, db: Session = Depends(get_
     ##return "El Alta del Usuario / Trabajador - Servicio / Relacionado se realizó exitosamente"
 
 ##17 / 6
-@app.post("/registroOld/", status_code=status.HTTP_201_CREATED)
-async def crear_registro_TrabajadorOld(registro:TrabajadorBase, db:db_dependency):
-    db_registro = Trabajador(**registro.dict())
-    db.add(db_registro)
-    db.commit()
-    return "El Alta del Trabajador se realizó exitosamente"
 ## octubre 2026 @app.post("/registro/", status_code=status.HTTP_201_CREATED)
 ############### podificado por gpt
 ## octubre 2026async def crear_registro_Trabajador(registro: TrabajadorBase, db: db_dependency):
@@ -590,108 +463,18 @@ async def crear_registro_TrabajadorOld(registro:TrabajadorBase, db:db_dependency
 
 ####################################################
 ####################################################
-@app.post("/registro1aN/")
-def crear_trabajador(trabajador: TrabajadorBase, db: Session = Depends(get_db)):
-    # Verificar si ya existe un trabajador con el mismo DNI
-    existente = db.query(Trabajador).filter(Trabajador.dni == trabajador.dni).first()
-    if existente:
-        raise HTTPException(
-           status_code=400,
-            detail="Ya existe un trabajador con este DNI"
-        )
-
-    # Usar el DNI como token
-    token = trabajador.dni
-
-    # Crear el registro usando el token como DNI
-    nuevo = Trabajador(**trabajador.dict(), token=token)
-    db.add(nuevo)
-    db.commit()
-    db.refresh(nuevo)
-
-    return {"id": nuevo.id, "token": token}
 
 # 28 octubre 2026 modificado para permitir que un trabajador tenga 2 servicios
 # por cada registro en tabla Trabajadores se pueden registrar 2 servicios o más en tabla ServiciosTrabajadores
 # al eliminar un trabajador en tabla Trabajadores se eliminan esos trabajadores en tabla Servicios_Trabajadores
 # al modificar descripción o foto en tabla Trabajador se visualiza esa modificación en todos los registros
-@app.post("/registrol/")
-def crear_trabajador(trabajador: TrabajadorBase, db: Session = Depends(get_db)):
-    # 🔍 Buscamos si ya existe el trabajador por su DNI
-    existente = db.query(Trabajador).filter(Trabajador.dni == trabajador.dni).first()
-    
-    if existente:
-        # 🔄 CAMBIO: En lugar de dar error, actualizamos sus datos (por si cambió foto o descripción)
-        # y dejamos que el flujo siga adelante sin trabar el Frontend
-        trabajador_data = trabajador.dict(exclude_unset=True)
-        for key, value in trabajador_data.items():
-            setattr(existente, key, value)
-        
-        db.commit()
-        db.refresh(existente)
-        return {"id": existente.id, "token": existente.token}
-
-    # Si es un DNI totalmente nuevo, se registra de la forma tradicional
-    token = trabajador.dni
-    nuevo = Trabajador(**trabajador.dict(), token=token)
-    db.add(nuevo)
-    db.commit()
-    db.refresh(nuevo)
-
-    return {"id": nuevo.id, "token": token}
 
 
 
 ####################################################
-@app.post("/registro/")
-def crear_trabajador(trabajador: TrabajadorBase, db: Session = Depends(get_db)):
-    # 🔍 1. Buscar si ya existe el trabajador por su DNI en PostgreSQL
-    existente = db.query(Trabajador).filter(Trabajador.dni == trabajador.dni).first()
-    
-    if existente:
-        # 🛡️ PROTECCIÓN CONTRA SOBREESCRITURAS DEL FRONTEND:
-        # Solo actualizamos los datos si el celular envía campos con texto real.
-        # Si envía cadenas vacías o espacios, preservamos los datos del primer oficio.
-        if trabajador.nombre and trabajador.nombre.strip() != "":
-            existente.nombre = trabajador.nombre
-        if trabajador.wsapp and trabajador.wsapp.strip() != "":
-            existente.wsapp = trabajador.wsapp
-        if trabajador.latitud and trabajador.latitud != 0.0:
-            existente.latitud = trabajador.latitud
-        if trabajador.longitud and trabajador.longitud != 0.0:
-            existente.longitud = trabajador.longitud
-            
-        # 📸 Protección crítica para la foto: si viene vacía no pisa la foto del oficio anterior
-        if trabajador.foto and trabajador.foto.strip() != "":
-            existente.foto = trabajador.foto
-            
-        # 📝 Protección crítica para la descripción (penales):
-        if trabajador.penales and trabajador.penales.strip() != "":
-            existente.penales = trabajador.penales
-
-        db.commit()
-        db.refresh(existente)
-        
-        print(f"🔄 Datos preservados y actualizados para el DNI existente: {trabajador.dni}")
-        return {"id": existente.id, "token": existente.token}
-
-    # 🆕 Si es un DNI totalmente nuevo, se registra de manera tradicional
-    token = trabajador.dni
-    nuevo = Trabajador(**trabajador.dict(), token=token)
-    db.add(nuevo)
-    db.commit()
-    db.refresh(nuevo)
-
-    return {"id": nuevo.id, "token": token}
 
 ####################################################
 
-@app.post("/registro Servicio/", status_code=status.HTTP_201_CREATED)
-async def crear_registro_Servicio(registro:ServicioBase, db:db_dependency):
-    db_registro = Servicio(**registro.dict())
-    db.add(db_registro)
-    db.commit()
-    return "El Alta del Servicio se realizó exitosamente"
 
 ### 18 de junio ahora la tabla asociativa
 #@app.post("/Relacionar_Trabajador_Servicio/", status_code=status.HTTP_201_CREATED)
@@ -703,71 +486,14 @@ async def crear_registro_Servicio(registro:ServicioBase, db:db_dependency):
  #   return "El Alta del Trabajador - Servicio / Relacionado se realizó exitosamente"
 ##################################################
 ##################################################
-@app.post("/Relacionar_Trabajador_Servicio1aN/", status_code=201)
-async def crear_Relacion_Trabajador_Servicio(registro: ServicioTrabajadorBase, db: db_dependency):
-    db_registro = Servicios_Trabajadores(**registro.dict())
-    db_registro.id = int(str(db_registro.servicio_id) + str(db_registro.trabajador_id))
-    db.add(db_registro)
-    db.commit()
-    return {"mensaje": "Relación creada correctamente"}
 
 ########
-@app.post("/Relacionar_Trabajador_Servicio/", status_code=201)
-async def crear_Relacion_Trabajador_Servicio(registro: ServicioTrabajadorBase, db: db_dependency):
-    # 🧮 Generamos el id compuesto respetando tu fórmula original
-    id_compuesto = int(str(registro.servicio_id) + str(registro.trabajador_id))
-    
-    # 🔍 Verificamos si esta relación EXACTA ya existía en la tabla asociativa
-    relacion_existente = db.query(Servicios_Trabajadores).filter(
-        Servicios_Trabajadores.id == id_compuesto
-    ).first()
-    
-    if relacion_existente:
-        # 📝 Si ya existe, actualizamos foto y penales si el celular envía información real
-        if registro.foto and registro.foto.strip() != "":
-            relacion_existente.foto = registro.foto
-        if registro.penales and registro.penales.strip() != "":
-            relacion_existente.penales = registro.penales
-# agregado precio
-        if registro.penales and registro.penales.strip() != "":
-            relacion_existente.precio = registro.precio
-            
-        db.commit() # Guardamos los datos actualizados
-        return {"mensaje": "Los datos de foto, precio y penales de la relación han sido actualizados con éxito"}
-
-    # Si el ID compuesto es libre, se guarda la nueva relación completa
-    db_registro = Servicios_Trabajadores(**registro.dict())
-    db_registro.id = id_compuesto
-    
-    db.add(db_registro)
-    db.commit()
-    return {"mensaje": "Relación creada correctamente"}
 
 ########
 # 28 octubre 2026 modificado para permitir que un trabajador tenga 2 servicios
 # por cada registro en tabla Trabajadores se pueden registrar 2 servicios o más en tabla ServiciosTrabajadores
 # al eliminar un trabajador en tabla Trabajadores se eliminan esos trabajadores en tabla Servicios_Trabajadores
 # al modificar descripción o foto en tabla Trabajador se visualiza esa modificación en todos los registros
-@app.post("/Relacionar_Trabajador_Serviciole/", status_code=201)
-async def crear_Relacion_Trabajador_Servicio(registro: ServicioTrabajadorBase, db: db_dependency):
-    # 🧮 Generamos el id compuesto respetando tu fórmula original
-    id_compuesto = int(str(registro.servicio_id) + str(registro.trabajador_id))
-    
-    # 🔍 Verificamos si esta relación EXACTA ya existía en la tabla asociativa
-    relacion_existente = db.query(Servicios_Trabajadores).filter(
-        Servicios_Trabajadores.id == id_compuesto
-    ).first()
-    
-    if relacion_existente:
-        # Si ya estaba anotado en este oficio, respondemos con éxito simulado para limpiar la pantalla del celular
-        return {"mensaje": "El trabajador ya se encontraba relacionado con este oficio anteriormente"}
-
-    # Si el ID compuesto es libre, se guarda la nueva relación (permitiendo el N a N)
-    db_registro = Servicios_Trabajadores(**registro.dict())
-    db_registro.id = id_compuesto
-    db.add(db_registro)
-    db.commit()
-    return {"mensaje": "Relación creada correctamente"}
 
 
 
@@ -781,85 +507,6 @@ import cloudinary
 import cloudinary.uploader
 
 # Supongamos que tu app está declarada arriba: app = FastAPI()
-@app.delete("/Borro_Aviso_Individual")
-async def delete_aviso_por_tupla(trabajador_id: int, nombre_servicio: str, db: Session = Depends(get_db)):
-    # 🔍 1. DECODIFICACIÓN Y BÚSQUEDA DEL AVISO ESPECÍFICO:
-    # Traemos también la columna 'foto' de la tabla intermedia (servicios_trabajadores)
-    aviso = db.execute(
-        text("""
-            SELECT st.id, st.trabajador_id, st.foto 
-            FROM servicios_trabajadores st
-            JOIN servicios s ON st.servicio_id = s.id
-            WHERE st.trabajador_id = :t_id AND s.titulo = :s_titulo
-            LIMIT 1
-        """),
-        {"t_id": trabajador_id, "s_titulo": nombre_servicio}
-    ).fetchone()
-    
-    if not aviso:
-        raise HTTPException(status_code=404, detail="El aviso solicitado no existe")
-        
-    id_asociativo = aviso.id
-    id_del_trabajador = aviso.trabajador_id
-    foto_aviso = aviso.foto  # 📸 Esta es la foto específica del aviso en servicios_trabajadores
-
-    # 🗑️ 2. ELIMINACIÓN DE LA FOTO DEL AVISO EN CLOUDINARY (Siempre se ejecuta)
-    if foto_aviso and "cloudinary.com" in foto_aviso:
-        try:
-            cloudinary.config(
-                cloud_name='dnlios4ua', 
-                api_key='747777351831491', 
-                api_secret='mvqCvHtSJYQHgKhtEwAfsHw93FI', 
-                secure=True
-            )
-            
-            # Extracción limpia del public_id contemplando carpetas y versiones
-            partes_url = foto_aviso.split("/upload/")
-            if len(partes_url) >= 2:
-                ruta_con_version = partes_url[1]
-                partes_ruta = ruta_con_version.split("/")
-                
-                # Quitamos el prefijo de versión 'v12345...' si existe
-                if partes_ruta[0].startswith("v") and partes_ruta[0][1:].isdigit():
-                    partes_ruta.pop(0)
-                    
-                public_id_completo = "/".join(partes_ruta).split(".")[0]
-                
-                # Borrado físico e invalidación inmediata de caché de este aviso individual
-                resultado = cloudinary.uploader.destroy(public_id_completo, invalidate=True)
-                print(f"🗑️ Foto del aviso '{nombre_servicio}' eliminada en Cloudinary: {resultado}")
-        except Exception as e:
-            print(f"⚠️ Alerta Cloudinary al borrar la foto del aviso: {e}")
-
-    # 🛡️ 3. ELIMINACIÓN EN BASE DE DATOS: Borramos el aviso de la tabla intermedia
-    db.execute(
-        text("DELETE FROM servicios_trabajadores WHERE id = :id_asociativo"),
-        {"id_asociativo": id_asociativo}
-    )
-    db.commit() # 💾 Guardamos cambios físicos de la eliminación del aviso
-    
-    # 🔍 4. CONTADOR REPRODUCTIVO: Contamos cuántos oficios le quedan vigentes
-    servicios_restantes = db.execute(
-        text("SELECT COUNT(*) FROM servicios_trabajadores WHERE trabajador_id = :t_id"),
-        {"t_id": id_del_trabajador}
-    ).scalar()
-    
-    # 🛑 5. LIMPIEZA DE PERFIL COMPLETO (Si era su último aviso activo)
-    if servicios_restantes == 0:
-        trabajador_base = db.query(Trabajador).filter(Trabajador.id == id_del_trabajador).first()
-        if trabajador_base:
-            # Si la tabla 'trabajadores' tiene otra foto de perfil general, puedes borrarla aquí de forma idéntica
-            
-            # Borrado definitivo de opiniones asociadas y del registro del Trabajador
-            db.query(Opinion).filter(Opinion.trabajador_id == id_del_trabajador).delete()
-            db.execute(
-                text("DELETE FROM trabajadores WHERE id = :t_id"),
-                {"t_id": id_del_trabajador}
-            )
-            db.commit()
-            return {"status": "success", "detail": "Se eliminó el aviso y su foto. Al ser el último, se dio de baja el perfil por completo."}
-            
-    return {"status": "success", "detail": "Aviso y su foto individual eliminados correctamente. Conservas tus otros servicios activos."}
 
 
 
@@ -868,29 +515,10 @@ async def delete_aviso_por_tupla(trabajador_id: int, nombre_servicio: str, db: S
 ##############################################
 ### ahora borro registro Trabajador
 
-@app.delete("/Borro registro Trabajador")
-async def delete_trabajador(trabajadorid: int, db: Session = Depends(get_db)):
-    usertr = db.query(Trabajador).get({"id": trabajadorid})
-    #elimino la fila que es unica. Con el get solucioné el problema de selección multiple filas con datos: 10,3, 10,4
-    if not usertr:  
-        return("No existe ese Trabajador")
-    db.delete(usertr)
-    db.commit()
-    return(usertr)
  
 ##############################################
 ### ahora borro registro de la tabla asociativa
 # Mucho laburo
-@app.delete("/Borro registro Relación Trabajador Servicio1aN")
-async def delete_Relacion_trabajador_servicio(servicioid: int, trabajadorid: int, db: Session = Depends(get_db)):
-    usersi = db.query(Servicios_Trabajadores).get({"id":int(str(servicioid)+str(trabajadorid)),"servicio_id": servicioid, "trabajador_id": trabajadorid})
-    #falta eliminarlo por método Manu
-    #elimino la fila que es unica. Con el get solucioné el problema de selección multiple filas con datos: 10,3, 10,4
-    if not usersi:  
-        return("No existe ese Servicio con ese Trabajador")
-    db.delete(usersi)
-    db.commit()
-    return(usersi)
  
 #############################################
 # 28 octubre 2026 modificado para permitir que un trabajador tenga 2 servicios
@@ -899,76 +527,6 @@ async def delete_Relacion_trabajador_servicio(servicioid: int, trabajadorid: int
 # al modificar descripción o foto en tabla Trabajador se visualiza esa modificación en todos los registros
 from sqlalchemy import text
 
-@app.delete("/Borro registro Relación Trabajador Servicio")
-async def delete_Relacion_trabajador_servicio(servicioid: int, trabajadorid: int, db: Session = Depends(get_db)):
-    # 🧮 1. Calculamos el ID compuesto exacto bajo tu fórmula original
-    id_compuesto = int(str(servicioid) + str(trabajadorid))
-    
-    # 🔍 2. Verificamos la existencia previa del aviso de forma limpia
-    existe_aviso = db.query(Servicios_Trabajadores).filter(
-        Servicios_Trabajadores.id == id_compuesto
-    ).first()
-    
-    if not existe_aviso:
-        raise HTTPException(status_code=404, detail="No existe ese Servicio asociado a ese Trabajador")
-    
-    # 🛡️ 3. OPERACIÓN CONEXIÓN CRUDA (Aislamiento Total del ORM):
-    # Abrimos una conexión directa desde el motor físico de Postgres. Esto anula por completo 
-    # cualquier cascade de SQLAlchemy en memoria y congela las relaciones ocultas.
-    with engine.begin() as conexion_directa:
-        # A. Borramos única y exclusivamente la fila de la tabla asociativa servicios_trabajadores
-        conexion_directa.execute(
-            text("DELETE FROM servicios_trabajadores WHERE id = :id_compuesto"),
-            {"id_compuesto": id_compuesto}
-        )
-        
-        # B. Conteo físico real directo a las tablas de PostgreSQL
-        resultado_conteo = conexion_directa.execute(
-            text("SELECT COUNT(*) FROM servicios_trabajadores WHERE trabajador_id = :trabajador_id"),
-            {"trabajador_id": trabajadorid}
-        ).scalar()
-        
-    # Sincronizamos y limpiamos la sesión principal del endpoint para informarle del borrado físico
-    db.commit()
-    db.close()
-    
-    # Volvemos a abrir la sesión limpia para evaluar el remanente real
-    db = Session(bind=engine)
-    servicios_restantes = resultado_conteo if resultado_conteo is not None else 0
-    
-    # 🛑 4. Si de verdad ya NO le queda ningún otro servicio en la app, limpiamos el perfil base
-    if servicios_restantes == 0:
-        trabajador_base = db.query(Trabajador).filter(Trabajador.id == trabajadorid).first()
-        if trabajador_base:
-            # Borramos la foto de Cloudinary para no dejar archivos huérfanos
-            if trabajador_base.foto and "cloudinary.com" in trabajador_base.foto:
-                try:
-                    cloudinary.config(
-                        cloud_name='dnlios4ua', 
-                        api_key='747777351831491', 
-                        api_secret='mvqCvHtSJYQHgKhtEwAfsHw93FI', 
-                        secure=True
-                    )
-                    public_id = trabajador_base.foto.split("/")[-1].split(".")[0]
-                    cloudinary.uploader.destroy(public_id)
-                except Exception as e:
-                    print(f"⚠️ Error al limpiar Cloudinary: {e}")
-            
-            # Limpieza final absoluta por fuera del ORM
-            with engine.begin() as conexion_limpieza:
-                conexion_limpieza.execute(
-                    text("DELETE FROM opiniones WHERE trabajador_id = :trabajador_id"),
-                    {"trabajador_id": trabajadorid}
-                )
-                conexion_limpieza.execute(
-                    text("DELETE FROM trabajadores WHERE id = :trabajador_id"),
-                    {"trabajador_id": trabajadorid}
-                )
-            db.commit()
-            return {"status": "success", "msg": "Se eliminó el servicio. Al ser el último, se dio de baja la cuenta de la plataforma."}
-            
-    # El trabajador conserva otros oficios fijos en la base de datos física de Postgres
-    return {"status": "success", "msg": f"Aviso del servicio {servicioid} eliminado correctamente. El trabajador conserva sus otros oficios activos."}
 
 
 from fastapi import Depends
@@ -980,10 +538,6 @@ from sqlalchemy.orm import Session
  #   opiniones = db.query(Opinion).filter(Opinion.trabajador_id == trabajador_id).order_by(Opinion.fecha.desc()).all()
   #  return opiniones
 
-@app.get("/opiniones_por_trabajador/{trabajador_id}")
-def opiniones_por_trabajador(trabajador_id: int, db: Session = Depends(get_db)):
-    opiniones = db.query(Opinion).filter(Opinion.trabajador_id == trabajador_id).order_by(Opinion.id.desc()).all()
-    return opiniones
 
 #@app.get("/opiniones_por_trabajador/{trabajador_id}")
 #def opiniones_por_trabajador(trabajador_id: int):
@@ -991,150 +545,15 @@ def opiniones_por_trabajador(trabajador_id: int, db: Session = Depends(get_db)):
   
 
 
-@app.get("/Obtengo_registro_Relación_Trabajador_Servicio")
-async def Busco_Relacion_trabajador_servicio(servicioid: int, trabajadorid: int, db: Session = Depends(get_db)):
-    usersi = db.query(Servicios_Trabajadores).get({"id":int(str(servicioid)+str(trabajadorid)),"servicio_id": servicioid, "trabajador_id": trabajadorid})
-    #falta eliminarlo por método Manu
-    #elimino la fila que es unica. Con el get solucioné el problema de selección multiple filas con datos: 10,3, 10,4
-    if not usersi:  
-        return("No existe ese Servicio con ese Trabajador")
-    db_serviciostrabajadoresId = db.query(Servicios_Trabajadores.id).all() 
-    db_serviciostrabajadores = db.query(Servicios_Trabajadores.servicio_id).all() 
-    db_serviciostrabajadores1 = db.query(Servicios_Trabajadores.trabajador_id).all() 
-    #db_serviciostrabajadores2 = db.query(Servicios_Trabajadores.precioxhora).all() 
-    db_serviciostrabajadores3 = db.query(Servicio.titulo).all() 
-    tit = [row[0] for row in db_serviciostrabajadores3] 
-
-   
-    db_servicios =  db.query(Servicio.id).all() 
-    tas = [row[0] for row in db_servicios]  
-
-    db_trabajadores = db.query(Trabajador.id).all()
-    db_trabajadoresname = db.query(Trabajador.nombre).all()
-    tat = [row[0] for row in db_trabajadoresname]
-
-    tags = [row[0] for row in db_serviciostrabajadores]  
-    tags1 = [row[0] for row in db_serviciostrabajadores1]  
-    #pxh =   [row[0] for row in db_serviciostrabajadores2] 
-    clave =  [row[0] for row in db_serviciostrabajadoresId] 
-
-
-#+ Recorro la tabla servicios_trabajadores y listo sus contenidos en users. Esto lo hago de 1 sola vez en lugar de hacer multiples querys
-
-    users=''
-    for i in range(0, len(tags1)):
-        #Manu
-        users = users +  str(clave[i]) + ' '+str(db.query(Servicio).get({"id": tags[i]}).id) + '-' + db.query(Servicio).get({"id": tags[i]}).titulo +' ============> '+str(db.query(Trabajador).get({"id": tags1[i]}).id) + '-' + db.query(Trabajador).get({"id": tags1[i]}).nombre  
-        ##users = users +  str(clave[i]) + ' '+str([ s.id for s in db_servicios if s.id == tags[i]]) + '-' + str([ tit[s.id-1] for s in db_servicios if s.id == tags[i]])  +' ============> '+str([ s.id for s in db_trabajadores if s.id == tags1[i]]) + '-' + str([ tat[s.id-1] for s in db_trabajadores if s.id == tags1[i]])  + " Precio por Hora $ " + str(pxh[i]) + '---'
-    users = users.split(sep='---', maxsplit=-1)
-    #return {'Servicios': tags, 'Trabajadores': tags1,  'Nombres de Servicios': tangarr, 'Nombres de Trabajadores': cgtarr,'Clave - Nombre de Trabajador y Clave - Servicio': users}
-    #return {'Claves - Nombre de Trabajador y Servicio Ofrecido por él': users}
-    return usersi
 #############################################
 
 
 ##########
 
-@app.get("/Listo_registros_Profesion_Trabajador_Servicio/{param}")
-async def Listo_Profesion_trabajador_servicio(param: str, db: Session = Depends(get_db)):
-
-    # Cuento los registros de servicios_trabajadores existentes
-    db_profes = db.query(Servicios_Trabajadores).join(Servicio).join(Trabajador).filter(Servicio.titulo == param).count() 
-    # Selecciono las columnas a listar: Joint de las 3 tablas de 
-    db_stmt = select(Servicios_Trabajadores.id, Servicio.titulo, Trabajador.nombre,Trabajador.wsapp,Trabajador.foto, Trabajador.penales, Trabajador.id).select_from (Servicios_Trabajadores).join (Servicio).join(Trabajador).where(Servicio.titulo == param and Servicio.id == Servicios_Trabajadores.servicio_id and Servicios_Trabajadores.trabajador_id == Trabajador.id) 
-    
-    # ejecuto la consulta
-    result = db.execute(db_stmt)
-    # asigno los valores a los 4 campos seleccionados
-    id =  [row[0] for row in result]
-
-    result = db.execute(db_stmt)
-    servicio =  [row[1] for row in result]
-
-    result = db.execute(db_stmt)
-    nombre =  [row[2] for row in result]
-
-    result = db.execute(db_stmt)
-    wsapp =  [row[3] for row in result]
-    #wsapp =  [row[5] for row in result]
-
-# agregado foto y penales
-    result = db.execute(db_stmt)
-    foto =  [row[4] for row in result]
-    #foto =  [row[6] for row in result]
-
-    result = db.execute(db_stmt)
-    penales =  [row[5] for row in result]
-    #penales =  [row[7] for row in result]
-# agregue clave del trabajador para opiniones
-    result = db.execute(db_stmt)
-    tid =  [row[6] for row in result]
-    #tid =  [row[8] for row in result]
-
-    
-    a=[]
-    #b=''
-    #genero tantos strings al front como registros existen de servicios_trabajadores
-    for i in range(0, db_profes):
-        a = a +[servicio[i]]+[nombre[i]]+['---']+[wsapp[i]]+[foto[i]]+[penales[i]]+[id[i]]+[tid[i]]
-        #a = a +[servicio[i]]+[nombre[i]]+['---']+['*****']+['./'+foto[i]]
-
-        #a = a +str(id[i])+' '+str(servicio[i])+' '+str(nombre[i])+' ' + ' $'+str(costo[i])+' ' +str(foto[i])+'---'
-        #### jul 02 
-        # w = wsapp[i]
-        #b= b +str(foto[i])
-    #a = a.split(sep='---', maxsplit=-1)
-    #b = b.split(sep='---', maxsplit=-1)
-
-    #a.pop() 
-    #'./claudio.jpeg'
-    
-    # jul 02
-    # return {'RegLog': a, 'Ws':w }
-    return {'RegLog': a }
 
 #############################################
 
-@app.get("/Trabajador_Servicios_Relacionados")
-async def get_Relacion_Trabajador_Servicios(db: Session = Depends(get_db)):
-    db_serviciostrabajadoresId = db.query(Servicios_Trabajadores.id).all() 
-    db_serviciostrabajadores = db.query(Servicios_Trabajadores.servicio_id).all() 
-    db_serviciostrabajadores1 = db.query(Servicios_Trabajadores.trabajador_id).all() 
-    #db_serviciostrabajadores2 = db.query(Servicios_Trabajadores.precioxhora).all() 
-    db_serviciostrabajadores3 = db.query(Servicio.titulo).all() 
-    tit = [row[0] for row in db_serviciostrabajadores3] 
-
-   
-    db_servicios =  db.query(Servicio.id).all() 
-    tas = [row[0] for row in db_servicios]  
-
-    db_trabajadores = db.query(Trabajador.id).all()
-    db_trabajadoresname = db.query(Trabajador.nombre).all()
-    tat = [row[0] for row in db_trabajadoresname]
-
-    tags = [row[0] for row in db_serviciostrabajadores]  
-    tags1 = [row[0] for row in db_serviciostrabajadores1]  
-    #pxh =   [row[0] for row in db_serviciostrabajadores2] 
-    clave =  [row[0] for row in db_serviciostrabajadoresId] 
-
-    
-#+ Recorro la tabla servicios_trabajadores y listo sus contenidos en users. Esto lo hago de 1 sola vez en lugar de hacer multiples querys
-
-    users=''
-    for i in range(0, len(tags1)):
-        #Manu
-        #users = users +  "Iden: " + str(clave[i]) + ' '+str(db.query(Servicio).get({"id": tags[i]}).id) + '-' + db.query(Servicio).get({"id": tags[i]}).titulo +' ============> '+str(db.query(Trabajador).get({"id": tags1[i]}).id) + '-' + db.query(Trabajador).get({"id": tags1[i]}).nombre  + " Precio por Hora $ " + str(pxh[i]) + '---'
-        users = users +  str(clave[i]) + ' '+str([ s.id for s in db_servicios if s.id == tags[i]]) + '-' + str([ tit[s.id-1] for s in db_servicios if s.id == tags[i]])  +' ============> '+str([ s.id for s in db_trabajadores if s.id == tags1[i]]) + '-' + str([ tat[s.id-1] for s in db_trabajadores if s.id == tags1[i]])  + '---'
-    users = users.split(sep='---', maxsplit=-1)
-    #return {'Servicios': tags, 'Trabajadores': tags1,  'Nombres de Servicios': tangarr, 'Nombres de Trabajadores': cgtarr,'Clave - Nombre de Trabajador y Clave - Servicio': users}
-    #return {'Claves - Nombre de Trabajador y Servicio Ofrecido por él': users}
-    return users
 #############################################
-@app.get("/Usuarios_Trabajadores_Servicios_Relacionados")
-async def get_Relacion_Usuario_Trabajador_Servicios(db: Session = Depends(get_db)):
-    db_servicios =  db.query(Servicio.id).all() 
-    db_serviciostrabajadores = db.query(Servicios_Trabajadores).all()
-    db_servtrab = db.query(Servicios_Trabajadores.servicio_id).all() 
     ##db_usuarisserviciostrabajadores = db.query(Usuarios_Servicios_Trabajadores.servicio_trabajador_id).all() 
     ##db_ususertra = db.query(Usuarios_Servicios_Trabajadores.usuario_id).all() 
     ##cla  = [row[0] for row in db_ususertra]
@@ -1182,188 +601,28 @@ async def get_Relacion_Usuario_Trabajador_Servicios(db: Session = Depends(get_db
     #return {'Claves': len(claves)}
   
 ####################################################
-@app.get("/ServiciosPesado/")
-async def Servicios(db: Session = Depends(get_db)):
-
-    # Cuento los registros de servicios_trabajadores existentes
-    db_servicios = db.query(Servicio.id).all()
-    tags = [row[0] for row in db_servicios] 
-    # Selecciono las columnas a listar: Joint de las 3 tablas de 
-    # ordenado alfabeticamente 
-    db_stmt = select(Servicio.titulo).select_from(Servicio).order_by(Servicio.titulo.asc())
-    # ejecuto la consulta
-    result = db.execute(db_stmt)
-    # asigno los valores a los 4 campos seleccionados
-    servicio =  [row[0] for row in result]
-
-    a=''
-    #genero tantos strings al front como registros existen de servicios_trabajadores
-    for i in range(0, len(tags)):
-        a = a +str(servicio[i])+'---'
-    a = a.split(sep='---', maxsplit=-1)
-    a.pop()
-    return {'RegLog': a }
 ####################################################
 from typing import Optional
 from fastapi import Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-@app.get("/ServiciosA/")
-async def Servicios(
-    q: Optional[str] = Query(default=None, min_length=1),
-    db: Session = Depends(get_db)
-):
-    # 1. Si no llega texto de búsqueda, devolvemos lista vacía al instante
-    if not q or not q.strip():
-        return {"RegLog": []}
-
-    texto_busqueda = q.strip()
-
-    # 2. Filtramos directamente en la base de datos por los que empiezan con 'q' (insensible a mayúsculas)
-    # y limitamos a 50 resultados para que viaje en milisegundos al celular
-    stmt = (
-        select(Servicio.titulo)
-        .where(Servicio.titulo.ilike(f"{texto_busqueda}%"))
-        .order_by(Servicio.titulo.asc())
-        .limit(50)
-    )
-
-    resultados = db.execute(stmt).scalars().all()
-
-    return {"RegLog": resultados}
 
 ####################################################
 from sqlalchemy import case, func, select
 
-@app.get("/Servicios/")
-async def Servicios(
-    q: Optional[str] = Query(default=None, min_length=1),
-    db: Session = Depends(get_db)
-):
-    if not q or not q.strip():
-        return {"RegLog": []}
-
-    texto_busqueda = q.strip()
-
-    prioridad = case(
-        (func.unaccent(Servicio.titulo).ilike(func.unaccent(f"{texto_busqueda}%")), 0),
-        else_=1
-    )
-
-    stmt = (
-        select(Servicio.titulo)
-        .where(func.unaccent(Servicio.titulo).ilike(func.unaccent(f"%{texto_busqueda}%")))
-        .order_by(prioridad, Servicio.titulo.asc())
-        .limit(50)
-    )
-
-    resultados = db.execute(stmt).scalars().all()
-
-    return {"RegLog": resultados}
 
 ####################################################
 
-@app.get("/Servicios_React/")
-async def Servicios(db: Session = Depends(get_db)):
-
-    # Cuento los registros de servicios_trabajadores existentes
-    db_servicios = db.query(Servicio.id).all()
-    tags = [row[0] for row in db_servicios] 
-    # Selecciono las columnas a listar: Joint de las 3 tablas de 
-    db_stmt = select(Servicio.titulo).select_from (Servicio) 
-    
-    # ejecuto la consulta
-    result = db.execute(db_stmt)
-    # asigno los valores a los 4 campos seleccionados
-    servicio =  [row[0] for row in result]
-
-    a=''
-    #genero tantos strings al front como registros existen de servicios_trabajadores
-    for i in range(0, len(tags)):
-        a = a +str(tags[i])+' '+str(servicio[i])+'---'
-    a = a.split(sep='---', maxsplit=-1)
-    a.pop()
-    a = [
-    #{int(linea.split(' ', 1)[0]), linea.split(' ', 1)[1]}
-    {"id": int(linea.split(' ', 1)[0]), "nombre": linea.split(' ', 1)[1]}
-    
-    for linea in a]
-    return {'RegLog': a }
 ####################################################
 
-@app.get("/Servicios/{id}", response_model=ServicioSchema)
-async def get_servicio(id: int, db: Session = Depends(get_db)):
-    db_servicio = db.query(Servicio).options(joinedload(Servicio.trabajadores)).\
-        where(Servicio.id == id).one()
-    return db_servicio
 
 
-@app.get("/Trabajadores/{id}", response_model=TrabajadorSchema)
-async def get_trabajador(id: int, db: Session = Depends(get_db)):
-    db_trabajador = db.query(Trabajador).options(joinedload(Trabajador.servicios)).\
-        where(Trabajador.id == id).one()
-    return db_trabajador
 
 
-@app.get("/TrabajadoresOld")
-async def get_trabajadores(db: Session = Depends(get_db)):
-    db_trabajadores = db.query(Trabajador.id).all()
-    #db_authors = db.query(Author).options(joinedload(Author.books)).all()
-    tags1 = [row[0] for row in db_trabajadores] 
-    db_trabajadoresname = db.query(Trabajador.nombre).all()
-    tat = [row[0] for row in db_trabajadoresname]
-    #Ahora busco los trabajadores
-    mi_lista = []
-    users=''
-    for i in range(0, len(tags1)):
-       
-       #users = users + str(db.query(Trabajador).get({"id": tags[i]}).id) + ' ' + db.query(Trabajador).get({"id": tags[i]}).nombre + '---'
-       users = users +str([ s.id for s in db_trabajadores if s.id == tags1[i]]) + '-' + str([ tat[s.id-1] for s in db_trabajadores if s.id == tags1[i]]) + '---'
-    users = users.split(sep='---', maxsplit=-1)
-    #return {'Clave y Nombrs de Trabajador': users}
-    return users
 ## 30 de octubre de 2026
 ## 18 de junio
 ## 18 de junio
-@app.get("/Listo_trabajadoresPorServicio/{titulo_servicio}")
-def listar_trabajadores_por_servicio(titulo_servicio: str, db: Session = Depends(get_db)):
-    consulta = (
-        db.query(
-            Servicio.titulo,                # row[0]
-            Trabajador.id,                 # row[1]
-            Trabajador.nombre,             # row[2]
-            Servicios_Trabajadores.penales,# row[3]
-            Servicios_Trabajadores.foto,   # row[4]
-            Trabajador.wsapp,              # row[5]
-            Trabajador.latitud,            # row[6]
-            Trabajador.longitud,           # row[7]
-            Trabajador.token,              # row[8]
-            Servicios_Trabajadores.precio  # 🌟 row[9] REQUERIDO: Extrae el precio de la base de datos
-        )
-        .join(Servicios_Trabajadores, Servicio.id == Servicios_Trabajadores.servicio_id)
-        .join(Trabajador, Trabajador.id == Servicios_Trabajadores.trabajador_id)
-        .filter(Servicio.titulo == titulo_servicio)
-        .all()
-    )
-
-    resultado = [
-        {
-            "servicio": row[0],
-            "id": row[1],
-            "nombre": row[2],
-            "penales": row[3],
-            "foto": row[4],
-            "wsapp": row[5],
-            "Latitud": row[6],
-            "Longitud": row[7],
-            "token": row[8],
-            "precio": str(row[9]) if row[9] is not None else "0"  # 🌟 Envía el precio limpio como texto
-        }
-        for row in consulta
-    ]
-
-    return {"trabajadores": resultado}
 
 
 ###########F I N BackEnd #########################################
@@ -1371,48 +630,8 @@ def listar_trabajadores_por_servicio(titulo_servicio: str, db: Session = Depends
 
 
 ## 18 de junio
-@app.get("/Listo_trabajadoresPorServicioV/{titulo_servicio}")
-def listar_trabajadores_por_servicio(titulo_servicio: str, db: Session = Depends(get_db)):
-    consulta = (
-        db.query(Servicio.titulo, Trabajador.id, Trabajador.nombre, Trabajador.penales, Trabajador.foto, Trabajador.wsapp, Trabajador.latitud, Trabajador.longitud, Trabajador.token)
-        .join(Servicios_Trabajadores, Servicio.id == Servicios_Trabajadores.servicio_id)
-        .join(Trabajador, Trabajador.id == Servicios_Trabajadores.trabajador_id)
-        .filter(Servicio.titulo == titulo_servicio)
-        .all()
-    )
-
-    resultado = [
-        {
-            "servicio": row[0],
-            "id": row[1],
-            "nombre": row[2],
-            "penales": row[3],
-            "foto": row[4],
-            "wsapp": row[5],
-            "Latitud": row[6],
-            "Longitud": row[7],
-                        # 🌟 LA SOLUCIÓN: Agrega esta línea para que viaje el token en el listado
-            "token": row[8] 
-        }
-        for row in consulta
-    ]
-
-    return {"trabajadores": resultado}
 
 ###########F I N BackEnd #########################################
-@app.post("/tracking/", status_code=status.HTTP_201_CREATED)
-async def crear_tracking(tracking: TrackingCreate, db: Session = Depends(get_db)):
-    nuevo_tracking = Tracking(
-        latitud=tracking.latitud,
-        longitud=tracking.longitud,
-        id_android=tracking.id_android,
-        comercio_id=tracking.comercio_id,  # FASE 1
-        fecha_hora=datetime.now(timezone.utc)  # Fecha calculada en backend
-    )
-    db.add(nuevo_tracking)
-    db.commit()
-    db.refresh(nuevo_tracking)
-    return {"mensaje": "Tracking registrado", "id": nuevo_tracking.id}
 
 
 ############## FASE 1 - ENDPOINTS NUEVOS (los anteriores no se tocaron) ##############
@@ -1485,62 +704,6 @@ def _todas(textos, tokens) -> bool:
     return all(any(w.startswith(tok) for w in palabras) for tok in tokens)
 
 
-@app.get("/comercios/{comercio_id}/servicios/")
-def servicios_de_comercio(
-    comercio_id: int,
-    q: Optional[str] = Query(default=None, min_length=1),
-    db: Session = Depends(get_db)
-):
-    buscado = re.sub(r"[^a-z0-9 ]+", " ", _norm(q)) if q else ""
-    buscado = re.sub(r"\s+", " ", buscado).strip()
-    if not buscado:
-        return {"RegLog": [], "detalle": {}}
-    tokens = _tokens(buscado)
-    if len(tokens) == 1:
-        buscado = tokens[0]   # "quiero yerba" -> "yerba"
-    varias = len(tokens) > 1
-
-    filas = (
-        db.query(Servicio.titulo, Trabajador.nombre,
-                 func.coalesce(Comercio_Producto.descripcion, Servicios_Trabajadores.penales))
-        .join(Servicios_Trabajadores, Servicio.id == Servicios_Trabajadores.servicio_id)
-        .join(Trabajador, Trabajador.id == Servicios_Trabajadores.trabajador_id)
-        .join(Comercio_Producto, Comercio_Producto.trabajador_id == Trabajador.id)
-        .filter(
-            Comercio_Producto.comercio_id == comercio_id,
-            Comercio_Producto.activo.is_(True),
-        )
-        .all()
-    )
-
-    prioridad = {}   # rubro -> 0 empieza igual, 1 palabra del rubro, 2 por un producto
-    detalle = {}     # rubro -> producto que coincidió (solo si apareció por un producto)
-    por_nombre = set()  # rubros cuyo detalle ya es un producto que coincide por su NOMBRE
-
-    for titulo, nombre, descripcion in filas:
-        if _norm(titulo).startswith(buscado):
-            prioridad[titulo] = 0
-        elif (_todas([titulo], tokens) if varias else _coincide(titulo, buscado)):
-            prioridad[titulo] = min(prioridad.get(titulo, 1), 1)
-        else:
-            en_nombre = _todas([nombre], tokens) if varias else _coincide(nombre, buscado)
-            en_algo = en_nombre or (
-                _todas([titulo, nombre, descripcion], tokens) if varias else _coincide(descripcion, buscado)
-            )
-            # Se muestra de ejemplo un producto que coincida por el nombre antes que por la descripción
-            if en_algo and titulo not in por_nombre and (en_nombre or titulo not in detalle):
-                prioridad.setdefault(titulo, 2)
-                if prioridad[titulo] == 2:
-                    texto = re.sub(r"\s*\([^()]*\)\s*$", "", descripcion or "")
-                    detalle[titulo] = f"{nombre} · {texto}" if texto else nombre
-                    if en_nombre:
-                        por_nombre.add(titulo)
-
-    rubros = sorted(prioridad, key=lambda t: (prioridad[t], t))[:50]
-    return {
-        "RegLog": rubros,
-        "detalle": {t: detalle[t] for t in rubros if prioridad[t] == 2 and t in detalle},
-    }
 
 
 # Búsqueda directa de PRODUCTOS de un comercio (la tienda muestra las tarjetas sin pasar por el rubro).
@@ -2836,276 +1999,29 @@ def propietario_borrar_promocion(
 ############## FIN FASE 1 - ENDPOINTS NUEVOS ##############
 ###########F I N BackEnd #########################################from pydantic import BaseModel
 
-@app.get("/Usuarios")
-async def get_usuarios(db: Session = Depends(get_db)):
-    db_usuarios = db.query(Usuario.id).all()
-    #db_authors = db.query(Author).options(joinedload(Author.books)).all()
-    tags1 = [row[0] for row in db_usuarios] 
-    db_usuariosname = db.query(Usuario.nombre).all()
-    tat = [row[0] for row in db_usuariosname]
-    #Ahora busco los trabajadores
-    mi_lista = []
-    users=''
-    for i in range(0, len(tags1)):
-       
-       #users = users + str(db.query(Trabajador).get({"id": tags[i]}).id) + ' ' + db.query(Trabajador).get({"id": tags[i]}).nombre + '---'
-       users = users +str([ s.id for s in db_usuarios if s.id == tags1[i]]) + '-' + str([ tat[s.id-1] for s in db_usuarios if s.id == tags1[i]]) + '---'
-    users = users.split(sep='---', maxsplit=-1)
-    return {'Clave y Nombre de Usuario': users}
 
-@app.get("/Usuarios/{id}")
-async def get_usuario(id: int, db: Session = Depends(get_db)):
-    db_usuario = db.query(Usuario).\
-        where(Usuario.id == id).one()
-    return db_usuario
 
 #### Actualización
-@app.patch("/trabajadoress/{trabajador_id}", response_model=TrabajadorPublic)
-def update_trabajador(
-    *,
-    session: Session = Depends(get_session),
-    trabajador_id: int,
-    trabajador: TrabajadorUpdate,
-):
-    db_trabajador = session.get(Trabajador, trabajador_id)
-    if not db_trabajador:
-        raise HTTPException(status_code=404, detail="Trabajador not found")
-    trabajador_data = trabajador.model_dump(exclude_unset=True)
-    for key, value in trabajador_data.items():
-        setattr(db_trabajador, key, value)
-    session.add(db_trabajador)
-    session.commit()
-    session.refresh(db_trabajador)
-    return db_trabajador
 
-@app.patch("/Actualizo registro precio x hora en Tabla Asociativa")
-def update_servicio_trabajador(
-    *, 
-    session: Session = Depends(get_session),
-    servicioid: int, trabajadorid: int, 
-    serviciotrabajador: Servicios_TrabajadoresUpdate,
-):
-
-    db_servicio_trabajador = session.query(Servicios_Trabajadores).get({"servicio_id": servicioid, "trabajador_id": trabajadorid})
-    
-    if not db_servicio_trabajador:  
-        return("No existe ese Servicio con ese Trabajador")
-    
-    servicio_trabajador_data = serviciotrabajador.model_dump(exclude_unset=True)
-    for key, value in servicio_trabajador_data.items():
-        setattr(db_servicio_trabajador, key, value)
-    session.add(db_servicio_trabajador)
-    session.commit()
-    session.refresh(db_servicio_trabajador)
-    return db_servicio_trabajador
     
     #db.delete(usersi)
     #db.commit()
     #return(usersi)
 from fastapi import Query
-@app.get("/login_unico/{token}", response_model=TrabajadorSchema)
-def login_unico(token: str, db: Session = Depends(get_db)):
-    trabajador = db.query(Trabajador).filter(
-        func.trim(Trabajador.token) == token.strip() # <-- Limpieza total en ejecución
-    ).first()
-
-    if not trabajador:
-        raise HTTPException(status_code=404, detail="Trabajador no encontrado o token inválido")
-
-    # ✅ Normalizar foto: nunca devolver None
-    if not trabajador.foto or trabajador.foto.strip() == "":
-        trabajador.foto = " "
-    print(trabajador.token)
-    return trabajador
  
 
 
 ####################################################
 # 🛠️ TRAMO EXTRAÍDO DEL BACKUP ADAPTADO PARA TU FRONTEND ACTUAL
 
-@app.delete("/trabajadores/{trabajadorid}") # ✅ Escucha la ruta estándar de tu Android
-async def delete_trabajador_completo(trabajadorid: int, db: Session = Depends(get_db)):
-    
-    # 1) Buscar al trabajador en PostgreSQL de forma limpia
-    usertr = db.query(Trabajador).filter(Trabajador.id == trabajadorid).first()
-    if not usertr:  
-        raise HTTPException(status_code=404, detail="No existe ese Trabajador")
-
-    # 2) [DESDE BACKUP] Eliminar foto de Cloudinary si existe antes de borrar el registro
-    if usertr.foto and "cloudinary.com" in usertr.foto:
-        try:
-            # Aseguramos credenciales locales antes de la llamada de destrucción
-            cloudinary.config(
-                cloud_name='dnlios4ua',
-                api_key='747777351831491',
-                api_secret='mvqCvHtSJYQHgKhtEwAfsHw93FI',
-                secure=True
-            )
-            public_id = usertr.foto.split("/")[-1].split(".")[0]
-            cloudinary.uploader.destroy(public_id)
-            print(f"🗑️ Foto vieja eliminada de Cloudinary con éxito: {public_id}")
-        except Exception as e:
-            print(f"⚠️ Error eliminando foto en Cloudinary: {e}")
-
-    # 3) [DESDE BACKUP] Eliminar opiniones asociadas en cascada
-    db.query(Opinion).filter(Opinion.trabajador_id == trabajadorid).delete()
-
-    # 4) [DESDE BACKUP] Eliminar filas en la tabla asociativa servicios_trabajadores
-    db.query(Servicios_Trabajadores).filter(
-        Servicios_Trabajadores.trabajador_id == trabajadorid
-    ).delete()
-
-    # 5) Eliminar el registro único del trabajador e impactar la BD física
-    db.delete(usertr)
-    db.commit() # 💾 Ejecuta de manera física y definitiva el borrado en Postgres
-
-    return {"status": "success", "msg": "Trabajador, relaciones, opiniones y foto eliminados correctamente"}
 
 #############################
-@app.patch("/trabajadores/{trabajador_id}", response_model=TrabajadorPublic)
-def update_penales(
-    *,
-    session: Session = Depends(get_session),
-    trabajador_id: int,
-    descripcion: str = Query(...)
-):
-    db_trabajador = session.get(Trabajador, trabajador_id)
-    if not db_trabajador:
-        raise HTTPException(status_code=404, detail="Trabajador not found")
-
-    # 🔹 Actualizar solo el campo "penales" con lo que llega como "descripcion"
-    db_trabajador.penales = descripcion  
-
-    session.add(db_trabajador)
-    session.commit()
-    session.refresh(db_trabajador)
-
-    return db_trabajador
 
 #############################    
-@app.patch("/Modificar_Descripcion_Aviso")
-async def modificar_descripcion_aviso(
-    trabajador_id: int,
-    nombre_servicio: str,
-    descripcion: str,
-    db: Session = Depends(get_db)
-):
-    resultado = db.execute(
-        text("""
-            UPDATE servicios_trabajadores
-            SET penales = :descripcion
-            WHERE trabajador_id = :t_id
-              AND servicio_id = (
-                  SELECT id FROM servicios WHERE titulo = :s_titulo LIMIT 1
-              )
-        """),
-        {
-            "descripcion": descripcion,
-            "t_id": trabajador_id,
-            "s_titulo": nombre_servicio
-        }
-    )
-
-    if resultado.rowcount == 0:
-        raise HTTPException(
-            status_code=404,
-            detail="El aviso solicitado no existe"
-        )
-
-    db.commit()
-
-    return {
-        "status": "success",
-        "detail": "Descripción del aviso actualizada correctamente"
-    }
 
 #############################    
-@app.patch("/Modificar_Precio_Aviso")
-async def modificar_precio_aviso(
-    trabajador_id: int,
-    nombre_servicio: str,
-    precio: str,
-    db: Session = Depends(get_db)
-):
-    resultado = db.execute(
-        text("""
-            UPDATE servicios_trabajadores
-            SET precio = :precio
-            WHERE trabajador_id = :t_id
-              AND servicio_id = (
-                  SELECT id FROM servicios WHERE titulo = :s_titulo LIMIT 1
-              )
-        """),
-        {
-            "precio": precio,
-            "t_id": trabajador_id,
-            "s_titulo": nombre_servicio
-        }
-    )
-
-    if resultado.rowcount == 0:
-        raise HTTPException(
-            status_code=404,
-            detail="El aviso solicitado no existe"
-        )
-
-    db.commit()
-
-    return {
-        "status": "success",
-        "detail": "Precio del aviso actualizado correctamente"
-    }
 
 ############################# 
-@app.put("/Modificar_Foto_Aviso")
-async def modificar_foto_aviso(
-    trabajador_id: int,
-    nombre_servicio: str,
-    datos: FotoUpdateSchema,
-    db: Session = Depends(get_db)
-):
-    # 1. Buscamos el aviso individual
-    aviso = db.execute(
-        text("""
-            SELECT st.id
-            FROM servicios_trabajadores st
-            JOIN servicios s ON st.servicio_id = s.id
-            WHERE st.trabajador_id = :t_id
-            AND s.titulo = :s_titulo
-            LIMIT 1
-        """),
-        {
-            "t_id": trabajador_id,
-            "s_titulo": nombre_servicio
-        }
-    ).fetchone()
-
-    if not aviso:
-        raise HTTPException(
-            status_code=404,
-            detail="El aviso solicitado no existe"
-        )
-
-    # 2. Actualizamos exclusivamente la foto del aviso
-    db.execute(
-        text("""
-            UPDATE servicios_trabajadores
-            SET foto = :nueva_foto
-            WHERE id = :id_aviso
-        """),
-        {
-            "nueva_foto": datos.nueva_foto_url,
-            "id_aviso": aviso.id
-        }
-    )
-
-    db.commit()
-
-    return {
-        "status": "success",
-        "foto": datos.nueva_foto_url,
-        "detail": "Foto del aviso actualizada correctamente"
-    }
 
 
 
