@@ -1750,15 +1750,7 @@ def crear_pedido(datos: PedidoIn, db: Session = Depends(get_db)):
             nombre=f[1], descripcion=f[4], precio_unitario=precio, cantidad=cantidad, subtotal=subtotal,
         ))
 
-    # Registro de tracking, como antes, ahora vinculado al pedido
-    db.add(Tracking(
-        latitud=datos.latitud or 0.0,
-        longitud=datos.longitud or 0.0,
-        id_android=(datos.id_android or "")[:200],
-        comercio_id=comercio.id,
-        pedido_id=pedido.id,
-        fecha_hora=datetime.now(timezone.utc),
-    ))
+    # El pedido ya guarda fecha, ubicación y comercio: no se copia en tracking.
     db.commit()
 
     return {
