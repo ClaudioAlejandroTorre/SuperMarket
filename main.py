@@ -193,6 +193,9 @@ class Comercio(Base):
     clave_sal = Column(String)
     intentos_fallidos = Column(Integer, nullable=False, default=0)
     bloqueado_hasta = Column(DateTime(timezone=True))
+    # Foto o logo del comercio (Cloudinary) y horario de atención en texto libre
+    foto = Column(String)
+    horario = Column(String)
 
 
 class Comercio_Producto(Base):
@@ -640,7 +643,8 @@ from sqlalchemy import case, func, select
 @app.get("/comercios/")
 def listar_comercios(db: Session = Depends(get_db)):
     filas = (
-        db.query(Comercio.id, Comercio.nombre, Comercio.whatsapp, Comercio.direccion, Comercio.localidad)
+        db.query(Comercio.id, Comercio.nombre, Comercio.whatsapp, Comercio.direccion, Comercio.localidad,
+                 Comercio.foto, Comercio.horario)
         .filter(Comercio.activo.is_(True))
         .order_by(Comercio.nombre)
         .all()
@@ -657,6 +661,8 @@ def listar_comercios(db: Session = Depends(get_db)):
             "whatsapp": wa or "",
             "direccion": f[3] or "",
             "localidad": f[4] or "",
+            "foto": f[5] or "",
+            "horario": f[6] or "",
         })
     return {"comercios": comercios}
 
@@ -1122,6 +1128,7 @@ def _foto_en_uso(db: Session, url: str) -> bool:
         or db.query(Servicios_Trabajadores.id).filter(Servicios_Trabajadores.foto == url).first()
         or db.query(Trabajador.id).filter(Trabajador.foto == url).first()
         or db.query(Promocion.id).filter(Promocion.foto == url).first()
+        or db.query(Comercio.id).filter(Comercio.foto == url).first()
     )
 
 
@@ -1407,6 +1414,7 @@ class PropietarioComercioUpdate(BaseModel):
     whatsapp: Optional[str] = None
     direccion: Optional[str] = None
     localidad: Optional[str] = None
+    horario: Optional[str] = None
 
 
 class PropietarioCambioClave(BaseModel):
@@ -1422,6 +1430,8 @@ def _comercio_a_dict(c: Comercio) -> dict:
         "tiene_whatsapp": _whatsapp_internacional(c.whatsapp) is not None,
         "direccion": c.direccion or "",
         "localidad": c.localidad or "",
+        "foto": c.foto or "",
+        "horario": c.horario or "",
     }
 
 
@@ -1462,7 +1472,66 @@ def propietario_editar_comercio(
             raise HTTPException(status_code=422, detail="La localidad puede tener hasta 80 caracteres")
         c.localidad = localidad or None
 
+    if datos.horario is not None:
+        horario = re.sub(r"\s+", " ", datos.horario).strip()
+        if len(horario) > 120:
+            raise HTTPException(status_code=422, detail="El horario puede tener hasta 120 caracteres")
+        c.horario = horario or None
+
     db.commit()
+    db.refresh(c)
+    return _comercio_a_dict(c)
+
+
+# Foto o logo del comercio: se sube a Cloudinary y reemplaza a la anterior (que se borra)
+@app.post("/propietario/comercio/foto")
+def propietario_foto_comercio(
+    file: UploadFile = File(...),
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    if file.content_type not in ("image/jpeg", "image/png", "image/webp"):
+        raise HTTPException(status_code=415, detail="La foto debe ser JPG, PNG o WEBP")
+    contenido = file.file.read(_MAX_FOTO_BYTES + 1)
+    if len(contenido) > _MAX_FOTO_BYTES:
+        raise HTTPException(status_code=413, detail="La foto es demasiado grande (máximo 6 MB)")
+
+    _configurar_cloudinary()
+    try:
+        resultado = cloudinary.uploader.upload(
+            contenido,
+            folder=f"comercios/{comercio.id}/logo",
+            resource_type="image",
+            transformation=[{"width": 600, "height": 600, "crop": "limit", "quality": "auto"}],
+        )
+    except Exception as e:
+        print("Error subiendo foto del comercio a Cloudinary:", e)
+        raise HTTPException(status_code=502, detail="No se pudo subir la foto. Probá de nuevo.")
+    url = resultado.get("secure_url")
+    if not url:
+        raise HTTPException(status_code=502, detail="No se pudo subir la foto. Probá de nuevo.")
+
+    c = db.query(Comercio).filter(Comercio.id == comercio.id).first()
+    anterior = c.foto
+    c.foto = url
+    db.commit()
+    if anterior and anterior != url and not _foto_en_uso(db, anterior):
+        _borrar_foto_cloudinary(anterior)
+    db.refresh(c)
+    return _comercio_a_dict(c)
+
+
+@app.delete("/propietario/comercio/foto")
+def propietario_quitar_foto_comercio(
+    comercio: Comercio = Depends(comercio_actual),
+    db: Session = Depends(get_db),
+):
+    c = db.query(Comercio).filter(Comercio.id == comercio.id).first()
+    anterior = c.foto
+    c.foto = None
+    db.commit()
+    if anterior and not _foto_en_uso(db, anterior):
+        _borrar_foto_cloudinary(anterior)
     db.refresh(c)
     return _comercio_a_dict(c)
 
