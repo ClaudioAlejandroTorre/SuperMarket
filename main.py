@@ -768,6 +768,19 @@ def buscar_productos_de_comercio(
         palabras = set(re.split(r"[^a-z0-9]+", _norm(texto)))
         return all(tok in palabras for tok in tokens)
 
+    # El cliente escribió el nombre de un rubro (ej. "aderezos" -> "Aderezos y salsas", "post" -> "Postres"):
+    # el rubro empieza con lo escrito o, desde 4 letras, alguna palabra del rubro empieza así
+    # ("salsa" -> "Aderezos y salsas"). "sal" no cuenta como rubro, para no mezclar con "La Salteña".
+    def nombra_rubro(titulo):
+        if varias:
+            return _todas([titulo], tokens)
+        if _norm(titulo).startswith(buscado):
+            return True
+        return len(buscado) >= 4 and any(p.startswith(buscado) for p in _palabras(titulo))
+
+    del_rubro_nombrado = [f for f in filas if nombra_rubro(f[0])]
+    ids_rubro = {f[1] for f in del_rubro_nombrado}
+
     por_exacta, por_nombre, por_descripcion, del_rubro = [], [], [], []
     for f in filas:
         titulo, nombre, descripcion = f[0], f[2], f[3]
@@ -785,6 +798,10 @@ def buscar_productos_de_comercio(
 
     # Si hay palabra exacta, se muestran solo esos (ej. "sal": Celusal sí, La Salteña no)
     elegidos = ordenar(por_exacta) or ordenar(por_nombre) or ordenar(por_descripcion) or ordenar(del_rubro)
+    if del_rubro_nombrado:
+        # Primero todo el rubro nombrado y después los demás productos que mencionan la palabra
+        otros = [f for f in elegidos if f[1] not in ids_rubro]
+        elegidos = ordenar(del_rubro_nombrado) + otros
     elegidos = elegidos[:60]
 
     # Rubros para "ver todo": primero los que coinciden por su nombre, después los de los resultados
