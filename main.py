@@ -1952,7 +1952,9 @@ def _promo_a_dict(p: "Promocion", comercio_nombre: Optional[str] = None, comerci
 # Tienda: promociones vigentes de UN comercio (cada comercio es independiente)
 @app.get("/promociones/")
 def promociones_vigentes(comercio_id: int, db: Session = Depends(get_db)):
-    hoy = date.today()
+    # Fecha de Argentina (UTC-3, sin horario de verano): el servidor está en hora UTC y,
+    # desde las 21 h, ya "vive" en el día siguiente y ocultaba las promos que vencen hoy.
+    hoy = datetime.now(timezone(timedelta(hours=-3))).date()
     consulta = (
         db.query(Promocion, Comercio.nombre, Comercio.whatsapp)
         .join(Comercio, Comercio.id == Promocion.comercio_id)
