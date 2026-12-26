@@ -196,6 +196,7 @@ class Comercio(Base):
     # Foto o logo del comercio (Cloudinary) y horario de atención en texto libre
     foto = Column(String)
     horario = Column(String)
+    slug = Column(String)  # nombre corto del link propio: puertostore.com/<slug>
 
 
 class Comercio_Producto(Base):
@@ -644,7 +645,7 @@ from sqlalchemy import case, func, select
 def listar_comercios(db: Session = Depends(get_db)):
     filas = (
         db.query(Comercio.id, Comercio.nombre, Comercio.whatsapp, Comercio.direccion, Comercio.localidad,
-                 Comercio.foto, Comercio.horario)
+                 Comercio.foto, Comercio.horario, Comercio.slug)
         .filter(Comercio.activo.is_(True))
         .order_by(Comercio.nombre)
         .all()
@@ -663,6 +664,7 @@ def listar_comercios(db: Session = Depends(get_db)):
             "localidad": f[4] or "",
             "foto": f[5] or "",
             "horario": f[6] or "",
+            "slug": (f[7] or "").strip().lower(),
         })
     return {"comercios": comercios}
 
@@ -1449,6 +1451,7 @@ def _comercio_a_dict(c: Comercio) -> dict:
         "localidad": c.localidad or "",
         "foto": c.foto or "",
         "horario": c.horario or "",
+        "slug": (c.slug or "").strip().lower(),
     }
 
 
