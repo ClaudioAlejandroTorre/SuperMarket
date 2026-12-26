@@ -197,6 +197,8 @@ class Comercio(Base):
     foto = Column(String)
     horario = Column(String)
     slug = Column(String)  # nombre corto del link propio: puertostore.com/<slug>
+    # Link exclusivo: quien entra por el link propio no ve los demás comercios
+    link_exclusivo = Column(Boolean, nullable=False, default=False)
 
 
 class Comercio_Producto(Base):
@@ -645,7 +647,7 @@ from sqlalchemy import case, func, select
 def listar_comercios(db: Session = Depends(get_db)):
     filas = (
         db.query(Comercio.id, Comercio.nombre, Comercio.whatsapp, Comercio.direccion, Comercio.localidad,
-                 Comercio.foto, Comercio.horario, Comercio.slug)
+                 Comercio.foto, Comercio.horario, Comercio.slug, Comercio.link_exclusivo)
         .filter(Comercio.activo.is_(True))
         .order_by(Comercio.nombre)
         .all()
@@ -665,6 +667,7 @@ def listar_comercios(db: Session = Depends(get_db)):
             "foto": f[5] or "",
             "horario": f[6] or "",
             "slug": (f[7] or "").strip().lower(),
+            "exclusivo": bool(f[8]),
         })
     return {"comercios": comercios}
 
@@ -1631,6 +1634,7 @@ class AdminLogin(BaseModel):
 class AdminComercioIn(BaseModel):
     nombre: str
     clave: str
+    slug: Optional[str] = None    # nombre corto del link; vacío = se arma solo con el nombre
     whatsapp: Optional[str] = None
     direccion: Optional[str] = None
     localidad: Optional[str] = None
@@ -1639,6 +1643,44 @@ class AdminComercioIn(BaseModel):
 class AdminComercioUpdate(BaseModel):
     activo: Optional[bool] = None
     clave: Optional[str] = None   # nueva clave del panel (por si el comerciante la olvidó)
+    slug: Optional[str] = None    # nombre corto del link propio: puertostore.com/<slug>
+    exclusivo: Optional[bool] = None  # link exclusivo: quien entra por su link no ve otros comercios
+
+
+# Palabras que no pueden ser link de un comercio (las usa la propia web)
+_SLUG_RESERVADOS = {"admin", "propietario", "assets", "static", "index", "api", "favicon", "robots", "terminos"}
+
+
+def _slug_desde_nombre(nombre: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", _norm(nombre))[:40]
+
+
+def _validar_slug(db: Session, slug: str, comercio_id: Optional[int] = None) -> str:
+    s = re.sub(r"\s+", "", _norm(slug or ""))
+    if not re.fullmatch(r"[a-z0-9-]{2,40}", s):
+        raise HTTPException(status_code=422, detail="El link debe tener entre 2 y 40 letras sin tildes, números o guiones (sin espacios)")
+    if s in _SLUG_RESERVADOS:
+        raise HTTPException(status_code=422, detail="Ese link está reservado por la web. Elegí otro.")
+    otro = db.query(Comercio.id).filter(func.lower(Comercio.slug) == s)
+    if comercio_id is not None:
+        otro = otro.filter(Comercio.id != comercio_id)
+    if otro.first():
+        raise HTTPException(status_code=409, detail="Ese link ya lo usa otro comercio")
+    return s
+
+
+def _slug_libre(db: Session, base: str) -> Optional[str]:
+    """Arma un link libre a partir del nombre: hornoparcero, hornoparcero2, hornoparcero3..."""
+    base = base if len(base) >= 2 else ""
+    if not base or base in _SLUG_RESERVADOS:
+        return None
+    usados = {(s or "").lower() for (s,) in db.query(Comercio.slug).all()}
+    if base not in usados:
+        return base
+    for n in range(2, 100):
+        if f"{base}{n}" not in usados:
+            return f"{base}{n}"
+    return None
 
 
 def _validar_clave_nueva(clave: str) -> str:
@@ -1658,6 +1700,8 @@ def _admin_comercio_dict(c: Comercio, productos: int) -> dict:
         "direccion": c.direccion or "",
         "localidad": c.localidad or "",
         "productos": productos,
+        "slug": (c.slug or "").strip().lower(),
+        "exclusivo": bool(c.link_exclusivo),
     }
 
 
@@ -1710,9 +1754,15 @@ def admin_crear_comercio(datos: AdminComercioIn, _: bool = Depends(admin_actual)
     direccion = re.sub(r"\s+", " ", datos.direccion or "").strip()[:120] or None
     localidad = re.sub(r"\s+", " ", datos.localidad or "").strip()[:80] or None
 
+    # Link propio: el que se escribió, o uno armado con el nombre ("Horno Parcero" -> hornoparcero)
+    if datos.slug and datos.slug.strip():
+        slug = _validar_slug(db, datos.slug)
+    else:
+        slug = _slug_libre(db, _slug_desde_nombre(nombre))
+
     sal = secrets.token_hex(16)
     c = Comercio(
-        nombre=nombre, whatsapp=whatsapp, direccion=direccion, localidad=localidad,
+        nombre=nombre, whatsapp=whatsapp, direccion=direccion, localidad=localidad, slug=slug,
         activo=True, clave_sal=sal, clave_hash=_hash_clave(clave, sal), intentos_fallidos=0,
     )
     db.add(c)
@@ -1731,6 +1781,10 @@ def admin_editar_comercio(
         raise HTTPException(status_code=404, detail="Comercio no encontrado")
     if datos.activo is not None:
         c.activo = datos.activo
+    if datos.slug is not None:
+        c.slug = _validar_slug(db, datos.slug, c.id)
+    if datos.exclusivo is not None:
+        c.link_exclusivo = datos.exclusivo
     if datos.clave is not None:
         clave = _validar_clave_nueva(datos.clave)
         c.clave_sal = secrets.token_hex(16)
