@@ -1,5 +1,5 @@
 """ 
-Versión 8/12/2026 depurado por Claude
+Versión 28/12/2026 depurado por Claude con promos
 /*Versión 4/11/2026 trabaja local con expo y permite que relación NaN entre Trabajadores y Servicios
 versión con expo qr y base de datos local
 Terminado borra fotos cuando se elimina aviso individual y las opiniones se juntan del mismo trabajador*/
@@ -1899,14 +1899,41 @@ def crear_pedido(datos: PedidoIn, db: Session = Depends(get_db)):
     if any(tid not in por_id for tid in cantidades):
         raise HTTPException(status_code=409, detail="Algunos productos ya no están disponibles en este comercio")
 
+    # Si el producto tiene una promo vigente, se cobra con la promo (la más nueva), aunque
+    # se haya agregado desde el buscador o un rubro y no desde la página de promociones.
+    promo_de = {}
+    if cantidades:
+        hoy = _hoy_argentina()
+        for p in (
+            db.query(Promocion)
+            .filter(
+                Promocion.comercio_id == comercio.id,
+                Promocion.activa.is_(True),
+                Promocion.trabajador_id.in_(list(cantidades.keys())),
+                (Promocion.hasta.is_(None)) | (Promocion.hasta >= hoy),
+            )
+            .order_by(Promocion.creada.desc())
+            .all()
+        ):
+            promo_de.setdefault(p.trabajador_id, p)
+
     total = Decimal(0)
     detalle = []   # (fila, precio_unitario, cantidad, subtotal, nombre_mostrado)
     for tid, cantidad in cantidades.items():
         f = por_id[tid]
         precio = _precio_a_decimal(f[5])
-        subtotal = precio * cantidad
+        promo = promo_de.get(tid)
+        if promo and promo.tipo in _PROMO_TIPOS:
+            subtotal = _total_promo(precio, cantidad, promo.tipo, promo.v1, promo.v2)
+            nombre = f"{f[1]} (promo {_etiqueta_promo(promo.tipo, promo.v1, promo.v2)})"
+            unitario = (subtotal / cantidad).quantize(Decimal("0.01"))
+            # Si con esa cantidad la promo todavía no rinde (ej. 1 unidad en un 3x2), va a precio normal
+            if subtotal >= precio * cantidad:
+                subtotal, nombre, unitario = precio * cantidad, f[1], precio
+        else:
+            subtotal, nombre, unitario = precio * cantidad, f[1], precio
         total += subtotal
-        detalle.append((f, precio, cantidad, subtotal, f[1]))
+        detalle.append((f, unitario, cantidad, subtotal, nombre))
 
     # Promociones: el precio lo calcula el servidor con la regla de la promo (3x2, 2.ª unidad, etc.)
     if cantidades_promo:
