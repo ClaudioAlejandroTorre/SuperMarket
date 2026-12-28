@@ -260,6 +260,11 @@ class Promocion(Base):
     activa = Column(Boolean, nullable=False, default=True)
     hasta = Column(Date)
     creada = Column(DateTime(timezone=True), server_default=func.now())
+    # Promo sobre un producto del comercio (se puede agregar al carrito)
+    trabajador_id = Column(Integer, ForeignKey('trabajadores.id'), nullable=True)
+    tipo = Column(String)          # precio | descuento | nxm | segunda | combo
+    v1 = Column(Numeric(12, 2))    # según el tipo (ver _PROMO_TIPOS)
+    v2 = Column(Numeric(12, 2))
 ############## FIN FASE 1 - COMERCIOS ##############
 
 class TrabajadorUpdate(SQLModel):
@@ -1827,7 +1832,8 @@ def _precio_a_decimal(texto) -> Decimal:
 
 
 class PedidoItemIn(BaseModel):
-    trabajador_id: int
+    trabajador_id: Optional[int] = None   # producto común
+    promo_id: Optional[int] = None        # o una promoción del comercio
     cantidad: int
 
 
@@ -1858,10 +1864,16 @@ def crear_pedido(datos: PedidoIn, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="Este comercio todavía no tiene un WhatsApp válido cargado")
 
     cantidades = {}
+    cantidades_promo = {}
     for it in datos.items:
         if it.cantidad < 1 or it.cantidad > 99:
             raise HTTPException(status_code=422, detail="La cantidad de cada producto debe estar entre 1 y 99")
-        cantidades[it.trabajador_id] = min(99, cantidades.get(it.trabajador_id, 0) + it.cantidad)
+        if it.promo_id is not None:
+            cantidades_promo[it.promo_id] = min(99, cantidades_promo.get(it.promo_id, 0) + it.cantidad)
+        elif it.trabajador_id is not None:
+            cantidades[it.trabajador_id] = min(99, cantidades.get(it.trabajador_id, 0) + it.cantidad)
+        else:
+            raise HTTPException(status_code=422, detail="Cada ítem del pedido debe ser un producto o una promoción")
 
     filas = (
         db.query(
@@ -1879,7 +1891,7 @@ def crear_pedido(datos: PedidoIn, db: Session = Depends(get_db)):
         .filter(
             Comercio_Producto.comercio_id == comercio.id,
             Comercio_Producto.activo.is_(True),
-            Comercio_Producto.trabajador_id.in_(list(cantidades.keys())),
+            Comercio_Producto.trabajador_id.in_(list(cantidades.keys()) or [-1]),
         )
         .all()
     )
@@ -1888,13 +1900,42 @@ def crear_pedido(datos: PedidoIn, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="Algunos productos ya no están disponibles en este comercio")
 
     total = Decimal(0)
-    detalle = []
+    detalle = []   # (fila, precio_unitario, cantidad, subtotal, nombre_mostrado)
     for tid, cantidad in cantidades.items():
         f = por_id[tid]
         precio = _precio_a_decimal(f[5])
         subtotal = precio * cantidad
         total += subtotal
-        detalle.append((f, precio, cantidad, subtotal))
+        detalle.append((f, precio, cantidad, subtotal, f[1]))
+
+    # Promociones: el precio lo calcula el servidor con la regla de la promo (3x2, 2.ª unidad, etc.)
+    if cantidades_promo:
+        hoy = _hoy_argentina()
+        promos = (
+            db.query(Promocion)
+            .filter(
+                Promocion.id.in_(list(cantidades_promo.keys())),
+                Promocion.comercio_id == comercio.id,
+                Promocion.activa.is_(True),
+                Promocion.trabajador_id.isnot(None),
+                (Promocion.hasta.is_(None)) | (Promocion.hasta >= hoy),
+            )
+            .all()
+        )
+        if len(promos) != len(cantidades_promo):
+            raise HTTPException(status_code=409, detail="Alguna promoción ya no está vigente. Revisá tu carrito.")
+        productos = _productos_de_promos(db, comercio.id, [p.trabajador_id for p in promos])
+        for p in promos:
+            prod = productos.get(p.trabajador_id)
+            if not prod:
+                raise HTTPException(status_code=409, detail="El producto de una promoción ya no está disponible")
+            cantidad = cantidades_promo[p.id]
+            subtotal = _total_promo(prod["precio"], cantidad, p.tipo, p.v1, p.v2)
+            unitario = (subtotal / cantidad).quantize(Decimal("0.01"))
+            fila = (prod["id"], prod["nombre"], prod["servicio_id"], prod["rubro"], prod["descripcion"], prod["precio"])
+            nombre = f"{prod['nombre']} (promo {_etiqueta_promo(p.tipo, p.v1, p.v2)})"
+            total += subtotal
+            detalle.append((fila, unitario, cantidad, subtotal, nombre))
 
     pedido = Pedido(
         comercio_id=comercio.id,
@@ -1907,10 +1948,10 @@ def crear_pedido(datos: PedidoIn, db: Session = Depends(get_db)):
     db.add(pedido)
     db.flush()  # para conocer el número de pedido
 
-    for f, precio, cantidad, subtotal in detalle:
+    for f, precio, cantidad, subtotal, nombre in detalle:
         db.add(Pedido_Item(
             pedido_id=pedido.id, trabajador_id=f[0], servicio_id=f[2], rubro=f[3],
-            nombre=f[1], descripcion=f[4], precio_unitario=precio, cantidad=cantidad, subtotal=subtotal,
+            nombre=nombre, descripcion=f[4], precio_unitario=precio, cantidad=cantidad, subtotal=subtotal,
         ))
 
     # El pedido ya guarda fecha, ubicación y comercio: no se copia en tracking.
@@ -1924,12 +1965,12 @@ def crear_pedido(datos: PedidoIn, db: Session = Depends(get_db)):
         "items": [
             {
                 "id": f[0],
-                "nombre": f[1],
+                "nombre": nombre,
                 "cantidad": cantidad,
                 "precio_unitario": float(precio),
                 "subtotal": float(subtotal),
             }
-            for f, precio, cantidad, subtotal in detalle
+            for f, precio, cantidad, subtotal, nombre in detalle
         ],
     }
 
@@ -1989,8 +2030,114 @@ def crear_opinion_del_comercio(
 ############## PROMOCIONES (las carga cada comercio desde su panel) ##############
 _MAX_PROMOS = 6
 
+# Tipos de promoción (siempre sobre un producto del comercio):
+#   precio    v1 = precio de promo por unidad
+#   descuento v1 = % de descuento (1 a 90)
+#   nxm       v1 = lleva N, v2 = paga M  (ej. 3x2)
+#   segunda   v1 = % de descuento en la 2.ª unidad (1 a 100)
+#   combo     v1 = cantidad N, v2 = precio total por N  (ej. 12 por $13.000)
+_PROMO_TIPOS = ("precio", "descuento", "nxm", "segunda", "combo")
+_CENT = Decimal("0.01")
 
-def _promo_a_dict(p: "Promocion", comercio_nombre: Optional[str] = None, comercio_whatsapp=None) -> dict:
+
+def _hoy_argentina() -> date:
+    return datetime.now(timezone(timedelta(hours=-3))).date()
+
+
+def _dec(x) -> Decimal:
+    return Decimal(str(x)) if x is not None else Decimal(0)
+
+
+def _total_promo(base, cantidad: int, tipo: str, v1, v2) -> Decimal:
+    """Total a cobrar por `cantidad` unidades con la promo. La tienda usa la misma regla."""
+    base, v1, v2 = _dec(base), _dec(v1), _dec(v2)
+    q = int(cantidad)
+    if tipo == "precio":
+        total = v1 * q
+    elif tipo == "descuento":
+        total = base * (Decimal(100) - v1) / Decimal(100) * q
+    elif tipo == "nxm":
+        n, m = int(v1), int(v2)
+        total = base * ((q // n) * m + q % n)
+    elif tipo == "segunda":
+        par = base + base * (Decimal(100) - v1) / Decimal(100)
+        total = par * (q // 2) + base * (q % 2)
+    elif tipo == "combo":
+        n = int(v1)
+        total = v2 * (q // n) + base * (q % n)
+    else:
+        total = base * q
+    return total.quantize(_CENT)
+
+
+def _num(x) -> str:
+    d = _dec(x)
+    return str(int(d)) if d == d.to_integral_value() else f"{d:.2f}".replace(".", ",")
+
+
+def _pesos(x) -> str:
+    d = _dec(x).quantize(_CENT)
+    entero = f"{int(d):,}".replace(",", ".")
+    cent = int((d - int(d)) * 100)
+    return f"${entero}" + (f",{cent:02d}" if cent else "")
+
+
+def _etiqueta_promo(tipo, v1, v2) -> str:
+    if tipo == "precio":
+        return "precio especial"
+    if tipo == "descuento":
+        return f"{_num(v1)}% OFF"
+    if tipo == "nxm":
+        return f"{_num(v1)}x{_num(v2)}"
+    if tipo == "segunda":
+        return "2.ª unidad gratis" if _dec(v1) >= 100 else f"{_num(v1)}% en la 2.ª unidad"
+    if tipo == "combo":
+        return f"{_num(v1)} por {_pesos(v2)}"
+    return "promo"
+
+
+def _titulo_auto(tipo, v1, v2, producto: str) -> str:
+    if tipo == "precio":
+        return f"{producto} a {_pesos(v1)}"[:60]
+    if tipo == "segunda":
+        return f"{_etiqueta_promo(tipo, v1, v2).capitalize()}: {producto}"[:60]
+    if tipo == "combo":
+        return f"Combo: {_num(v1)} {producto} por {_pesos(v2)}"[:60]
+    return f"{_etiqueta_promo(tipo, v1, v2)} en {producto}"[:60]
+
+
+def _productos_de_promos(db: Session, comercio_id: int, trabajador_ids) -> dict:
+    """Nombre, rubro y precio (del comercio) de los productos de sus promociones."""
+    ids = [t for t in set(trabajador_ids) if t is not None]
+    if not ids:
+        return {}
+    filas = (
+        db.query(
+            Trabajador.id, Trabajador.nombre, Servicio.id, Servicio.titulo,
+            func.coalesce(Comercio_Producto.descripcion, Servicios_Trabajadores.penales),
+            Comercio_Producto.precio,
+            func.coalesce(Comercio_Producto.foto, Servicios_Trabajadores.foto),
+        )
+        .select_from(Comercio_Producto)
+        .join(Trabajador, Trabajador.id == Comercio_Producto.trabajador_id)
+        .join(Servicios_Trabajadores, Servicios_Trabajadores.trabajador_id == Trabajador.id)
+        .join(Servicio, Servicio.id == Servicios_Trabajadores.servicio_id)
+        .filter(
+            Comercio_Producto.comercio_id == comercio_id,
+            Comercio_Producto.activo.is_(True),
+            Comercio_Producto.trabajador_id.in_(ids),
+        )
+        .all()
+    )
+    return {
+        f[0]: {"id": f[0], "nombre": f[1], "servicio_id": f[2], "rubro": f[3], "descripcion": f[4],
+               "precio": _precio_a_decimal(f[5]), "foto": f[6] or ""}
+        for f in filas
+    }
+
+
+def _promo_a_dict(p: "Promocion", comercio_nombre: Optional[str] = None, comercio_whatsapp=None,
+                  producto: Optional[dict] = None) -> dict:
     d = {
         "id": p.id,
         "titulo": p.titulo,
@@ -1998,7 +2145,17 @@ def _promo_a_dict(p: "Promocion", comercio_nombre: Optional[str] = None, comerci
         "foto": p.foto or "",
         "activa": bool(p.activa),
         "hasta": p.hasta.isoformat() if p.hasta else "",
+        "trabajador_id": p.trabajador_id,
+        "tipo": p.tipo or "",
+        "v1": float(p.v1) if p.v1 is not None else None,
+        "v2": float(p.v2) if p.v2 is not None else None,
     }
+    if producto:
+        d["producto"] = producto["nombre"]
+        d["rubro"] = producto["rubro"]
+        d["precio_base"] = float(producto["precio"])
+        d["foto_producto"] = producto["foto"]
+        d["etiqueta"] = _etiqueta_promo(p.tipo, p.v1, p.v2)
     if comercio_nombre is not None:
         d["comercio_id"] = p.comercio_id
         d["comercio"] = comercio_nombre
@@ -2011,19 +2168,25 @@ def _promo_a_dict(p: "Promocion", comercio_nombre: Optional[str] = None, comerci
 def promociones_vigentes(comercio_id: int, db: Session = Depends(get_db)):
     # Fecha de Argentina (UTC-3, sin horario de verano): el servidor está en hora UTC y,
     # desde las 21 h, ya "vive" en el día siguiente y ocultaba las promos que vencen hoy.
-    hoy = datetime.now(timezone(timedelta(hours=-3))).date()
+    hoy = _hoy_argentina()
     consulta = (
         db.query(Promocion, Comercio.nombre, Comercio.whatsapp)
         .join(Comercio, Comercio.id == Promocion.comercio_id)
         .filter(
             Comercio.activo.is_(True),
             Promocion.activa.is_(True),
+            Promocion.trabajador_id.isnot(None),
             (Promocion.hasta.is_(None)) | (Promocion.hasta >= hoy),
         )
     )
     consulta = consulta.filter(Promocion.comercio_id == comercio_id)
     filas = consulta.order_by(Promocion.creada.desc()).limit(30).all()
-    return {"promociones": [_promo_a_dict(p, nombre, wa) for p, nombre, wa in filas]}
+    productos = _productos_de_promos(db, comercio_id, [p.trabajador_id for p, _, _ in filas])
+    # Solo las promos cuyo producto sigue a la venta en el comercio
+    return {"promociones": [
+        _promo_a_dict(p, nombre, wa, productos[p.trabajador_id])
+        for p, nombre, wa in filas if p.trabajador_id in productos
+    ]}
 
 
 class PromocionIn(BaseModel):
@@ -2031,6 +2194,58 @@ class PromocionIn(BaseModel):
     texto: Optional[str] = None
     activa: Optional[bool] = None
     hasta: Optional[str] = None   # "AAAA-MM-DD" o "" para sin vencimiento
+    trabajador_id: Optional[int] = None
+    tipo: Optional[str] = None
+    v1: Optional[float] = None
+    v2: Optional[float] = None
+
+
+def _aplicar_regla_promo(db: Session, comercio: Comercio, p: "Promocion", datos: PromocionIn):
+    """Producto, tipo y valores de la promo: se validan contra el precio del producto en el comercio."""
+    tid = datos.trabajador_id if datos.trabajador_id is not None else p.trabajador_id
+    tipo = datos.tipo if datos.tipo is not None else p.tipo
+    v1 = datos.v1 if datos.v1 is not None else (float(p.v1) if p.v1 is not None else None)
+    v2 = datos.v2 if datos.v2 is not None else (float(p.v2) if p.v2 is not None else None)
+    if tid is None:
+        raise HTTPException(status_code=422, detail="Elegí el producto de la promoción")
+    if tipo not in _PROMO_TIPOS:
+        raise HTTPException(status_code=422, detail="Elegí el tipo de promoción")
+    prod = _productos_de_promos(db, comercio.id, [tid]).get(tid)
+    if not prod:
+        raise HTTPException(status_code=404, detail="Ese producto no está a la venta en tu comercio")
+    base = prod["precio"]
+    if base <= 0:
+        raise HTTPException(status_code=422, detail="El producto no tiene precio cargado: ponele precio antes de hacer la promo")
+
+    def entero(x, desde, hasta, nombre):
+        if x is None or float(x) != int(x) or not (desde <= int(x) <= hasta):
+            raise HTTPException(status_code=422, detail=f"{nombre} debe ser un número entero entre {desde} y {hasta}")
+        return int(x)
+
+    if tipo == "precio":
+        if v1 is None or v1 <= 0 or _dec(v1) >= base:
+            raise HTTPException(status_code=422, detail=f"El precio de promo debe ser mayor a 0 y menor al precio normal ({_pesos(base)})")
+        v2 = None
+    elif tipo == "descuento":
+        v1 = entero(v1, 1, 90, "El descuento (%)")
+        v2 = None
+    elif tipo == "nxm":
+        v1 = entero(v1, 2, 10, "Cuántos lleva")
+        v2 = entero(v2, 1, v1 - 1, "Cuántos paga")
+    elif tipo == "segunda":
+        v1 = entero(v1, 1, 100, "El descuento en la 2.ª unidad (%)")
+        v2 = None
+    elif tipo == "combo":
+        v1 = entero(v1, 2, 99, "La cantidad del combo")
+        if v2 is None or v2 <= 0 or _dec(v2) >= base * v1:
+            raise HTTPException(status_code=422, detail=f"El precio del combo debe ser menor a {v1} unidades a precio normal ({_pesos(base * v1)})")
+    p.trabajador_id, p.tipo = tid, tipo
+    p.v1 = _dec(v1).quantize(_CENT)
+    p.v2 = _dec(v2).quantize(_CENT) if v2 is not None else None
+    # Sin título escrito, se arma solo (ej. "3x2 en Empanadas de carne")
+    if not (p.titulo or "").strip():
+        p.titulo = _titulo_auto(tipo, p.v1, p.v2, prod["nombre"])
+    return prod
 
 
 def _aplicar_promo(p: "Promocion", datos: PromocionIn):
@@ -2071,7 +2286,8 @@ def propietario_promociones(comercio: Comercio = Depends(comercio_actual), db: S
         .order_by(Promocion.creada.desc())
         .all()
     )
-    return {"promociones": [_promo_a_dict(p) for p in filas]}
+    productos = _productos_de_promos(db, comercio.id, [p.trabajador_id for p in filas])
+    return {"promociones": [_promo_a_dict(p, producto=productos.get(p.trabajador_id)) for p in filas]}
 
 
 @app.post("/propietario/promociones", status_code=status.HTTP_201_CREATED)
@@ -2081,14 +2297,16 @@ def propietario_crear_promocion(
     cantidad = db.query(func.count(Promocion.id)).filter(Promocion.comercio_id == comercio.id).scalar() or 0
     if cantidad >= _MAX_PROMOS:
         raise HTTPException(status_code=409, detail=f"Podés tener hasta {_MAX_PROMOS} promociones. Quitá alguna para agregar otra.")
-    if not (datos.titulo or "").strip():
-        raise HTTPException(status_code=422, detail="El título es obligatorio")
     p = Promocion(comercio_id=comercio.id, activa=True)
-    _aplicar_promo(p, datos)
+    if (datos.titulo or "").strip():
+        _aplicar_promo(p, datos)
+    else:
+        _aplicar_promo(p, datos.copy(update={"titulo": None}))
+    prod = _aplicar_regla_promo(db, comercio, p, datos)
     db.add(p)
     db.commit()
     db.refresh(p)
-    return _promo_a_dict(p)
+    return _promo_a_dict(p, producto=prod)
 
 
 @app.put("/propietario/promociones/{promo_id}")
@@ -2097,10 +2315,14 @@ def propietario_editar_promocion(
     comercio: Comercio = Depends(comercio_actual), db: Session = Depends(get_db)
 ):
     p = _promo_del_comercio(db, comercio, promo_id)
+    if datos.titulo is not None and not datos.titulo.strip():
+        p.titulo = ""   # título vacío: se vuelve a armar solo con la regla
+        datos = datos.copy(update={"titulo": None})
     _aplicar_promo(p, datos)
+    prod = _aplicar_regla_promo(db, comercio, p, datos)
     db.commit()
     db.refresh(p)
-    return _promo_a_dict(p)
+    return _promo_a_dict(p, producto=prod)
 
 
 @app.post("/propietario/promociones/{promo_id}/foto")
